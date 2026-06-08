@@ -66,33 +66,57 @@ const buildPayload = (node) => {
       };
     }
 
-    case "interactiveButtons":
-      return {
-        type: "interactive",
-        interactive: {
-          type: "button",
-          body: { text: d.body || " " },
-          action: {
-            buttons: (d.buttons || []).map((btn) => ({
-              type: "reply",
-              reply: { id: btn.id, title: btn.label },
-            })),
-          },
-        },
+    case "interactiveButtons": {
+      const interactive = {
+        type: d.buttonType === "cta_url" ? "cta_url" : "button",
+        body: { text: d.body || " " },
       };
+      if (d.headerType === "text" && d.headerText) {
+        interactive.header = { type: "text", text: d.headerText };
+      }
+      if (d.footer) {
+        interactive.footer = { text: d.footer };
+      }
+      if (d.buttonType === "cta_url") {
+        interactive.action = {
+          name: "cta_url",
+          parameters: { display_text: d.ctaLabel || "Learn More", url: d.ctaUrl || "" },
+        };
+      } else {
+        interactive.action = {
+          buttons: (d.buttons || []).map((btn) => ({
+            type: "reply",
+            reply: { id: btn.id, title: btn.label },
+          })),
+        };
+      }
+      return { type: "interactive", interactive };
+    }
 
-    case "interactiveList":
-      return {
-        type: "interactive",
-        interactive: {
-          type: "list",
-          body: { text: d.body || " " },
-          action: {
-            button: d.buttonLabel || "Choose",
-            sections: d.sections || [],
-          },
+    case "interactiveList": {
+      const interactive = {
+        type: "list",
+        body: { text: d.body || " " },
+        action: {
+          button: d.buttonLabel || "Choose",
+          sections: (d.sections || []).map((sec) => ({
+            title: sec.title,
+            rows: (sec.rows || []).map((row) => ({
+              id: row.id,
+              title: row.title,
+              ...(row.description ? { description: row.description } : {}),
+            })),
+          })),
         },
       };
+      if (d.headerType === "text" && d.headerText) {
+        interactive.header = { type: "text", text: d.headerText };
+      }
+      if (d.footer) {
+        interactive.footer = { text: d.footer };
+      }
+      return { type: "interactive", interactive };
+    }
 
     default:
       return null;
