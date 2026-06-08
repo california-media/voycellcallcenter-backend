@@ -65,6 +65,12 @@ const wabaTemplateSchema = new mongoose.Schema(
     components: [componentSchema],
     metaTemplateId: { type: String }, // Meta template ID
     status: { type: String, default: "pending" }, // pending, approved, rejected
+    buttonClicks: [
+      {
+        buttonText: { type: String, required: true },
+        count: { type: Number, default: 0 },
+      },
+    ],
   },
   { timestamps: true }
 );

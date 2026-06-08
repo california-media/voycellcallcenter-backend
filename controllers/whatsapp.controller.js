@@ -1238,6 +1238,12 @@ function parseWhatsAppMessage(msg) {
         content.name = msg.location?.name;
     }
 
+    // 🔹 BUTTON (template quick reply tap)
+    if (messageType === "button") {
+        content.buttonText = msg.button?.text;
+        content.buttonPayload = msg.button?.payload;
+    }
+
     // 🔹 INTERACTIVE (buttons / list)
     if (messageType === "interactive") {
         content.interactiveType = msg.interactive?.type;
@@ -1765,7 +1771,9 @@ exports.webhookReceive = async (req, res) => {
         }
 
         for (const msg of value.messages || []) {
+            console.log(`[webhook:raw] msgId=${msg.id} raw_type=${msg.type} from=${msg.from} context=${JSON.stringify(msg.context || null)} button=${JSON.stringify(msg.button || null)}`);
             const { messageType, content } = parseWhatsAppMessage(msg);
+            console.log(`[webhook:parsed] msgId=${msg.id} messageType=${messageType} content=${JSON.stringify(content)}`);
             let s3dataurl = "";
             let attachmentName = "";
             let mimeType = "";
@@ -1827,6 +1835,7 @@ exports.webhookReceive = async (req, res) => {
                 messageTimestamp: new Date(msg.timestamp * 1000),
                 raw: msg
             });
+            console.log(`[webhook:db_saved] msgId=${msg.id} messageType=${messageType} buttonText=${content.buttonText || "n/a"}`);
 
             await updateChatLastMessage({
                 userId: messageOwner._id,
@@ -1834,6 +1843,30 @@ exports.webhookReceive = async (req, res) => {
                 direction: "incoming",
                 timestamp: new Date(msg.timestamp * 1000)
             });
+
+            // Track quick reply button clicks against the originating template
+            if (messageType === "button" && content.buttonText && msg.context?.id) {
+                try {
+                    const originalMsg = await WhatsAppMessage.findOne({
+                        userId: messageOwner._id,
+                        metaMessageId: msg.context.id,
+                        messageType: "template",
+                    }).lean();
+                    const templateName = originalMsg?.content?.template?.name;
+                    if (templateName) {
+                        await WabaTemplate.updateOne(
+                            { user: messageOwner._id, name: templateName, "buttonClicks.buttonText": content.buttonText },
+                            { $inc: { "buttonClicks.$.count": 1 } }
+                        );
+                        await WabaTemplate.updateOne(
+                            { user: messageOwner._id, name: templateName, "buttonClicks.buttonText": { $ne: content.buttonText } },
+                            { $push: { buttonClicks: { buttonText: content.buttonText, count: 1 } } }
+                        );
+                    }
+                } catch (analyticsErr) {
+                    console.error("[webhook:analytics] failed to track button click:", analyticsErr.message);
+                }
+            }
 
             console.log(`[webhook:msg] from=${msg.from} type=${messageType} connections=${connections.length}`);
 

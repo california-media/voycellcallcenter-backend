@@ -80,7 +80,8 @@ const whatsappMessageSchema = new mongoose.Schema(
         "interactive",
         "template",
         "reaction",
-        "system"
+        "system",
+        "button"
       ],
       required: true,
       index: true,
@@ -120,6 +121,10 @@ const whatsappMessageSchema = new mongoose.Schema(
       interactiveType: String,   // button_reply, list_reply
       interactiveId: String,
       interactiveTitle: String,
+
+      // button (template quick reply tap — Meta type: "button")
+      buttonText: String,
+      buttonPayload: String,
 
       // template
       // template
