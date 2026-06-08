@@ -117,10 +117,13 @@ const whatsappMessageSchema = new mongoose.Schema(
       // contacts
       contacts: Array,
 
-      // interactive
+      // interactive incoming (user button/list reply)
       interactiveType: String,   // button_reply, list_reply
       interactiveId: String,
       interactiveTitle: String,
+
+      // interactive outgoing (automation-sent buttons/list)
+      interactive: mongoose.Schema.Types.Mixed,
 
       // button (template quick reply tap — Meta type: "button")
       buttonText: String,

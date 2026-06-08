@@ -1,3 +1,4 @@
+const { uploadWhatsAppMediaToS3 } = require("../utils/uploadWhatsAppMedia");
 const WabaFlow = require("../models/WabaFlow");
 const WabaFlowSession = require("../models/WabaFlowSession");
 const WabaFlowSubmission = require("../models/WabaFlowSubmission");
@@ -141,6 +142,24 @@ exports.manualTrigger = async (req, res) => {
     await executeNode(session, flow, null);
 
     res.json({ success: true, message: "Flow started", session });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+// POST /api/waba/automation/upload-media
+exports.uploadMedia = async (req, res) => {
+  try {
+    if (!req.file) return res.status(400).json({ success: false, message: "No file provided" });
+    const { mediaType = "image" } = req.body;
+    const url = await uploadWhatsAppMediaToS3({
+      userId: req.user._id.toString(),
+      messageType: mediaType,
+      buffer: req.file.buffer,
+      mimeType: req.file.mimetype,
+      originalName: req.file.originalname,
+    });
+    res.json({ success: true, url });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
   }

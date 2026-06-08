@@ -227,9 +227,48 @@ const executeNode = async (session, flow, userInput) => {
   // Send message for message-type nodes
   if (["text", "media", "interactiveButtons", "interactiveList"].includes(node.type)) {
     const payload = buildPayload(node);
+    let metaMessageId = null;
     if (payload && phoneNumberId && accessToken) {
-      await sendWabaMessage(phoneNumberId, accessToken, session.contactPhone, payload);
+      const metaResult = await sendWabaMessage(phoneNumberId, accessToken, session.contactPhone, payload).catch(() => null);
+      metaMessageId = metaResult?.messages?.[0]?.id || null;
     }
+
+    const d = node.data || {};
+    const storedMessageType =
+      node.type === "text"   ? "text" :
+      node.type === "media"  ? (d.mediaType || "image") :
+      "interactive";
+
+    // Build interactive data structure for buttons/list nodes
+    let interactiveData = null;
+    if (node.type === "interactiveButtons") {
+      interactiveData = {
+        type: d.buttonType === "cta_url" ? "cta_url" : "button",
+        header: d.headerType === "text" && d.headerText ? { type: "text", text: d.headerText } : null,
+        body: d.body || "",
+        footer: d.footer || "",
+        buttons: d.buttonType === "cta_url"
+          ? [{ type: "cta_url", text: d.ctaLabel || "Learn More", url: d.ctaUrl || "" }]
+          : (d.buttons || []).map((btn) => ({ type: "reply", text: btn.label })),
+      };
+    } else if (node.type === "interactiveList") {
+      interactiveData = {
+        type: "list",
+        header: d.headerType === "text" && d.headerText ? { type: "text", text: d.headerText } : null,
+        body: d.body || "",
+        footer: d.footer || "",
+        buttonLabel: d.buttonLabel || "Choose",
+        sections: (d.sections || []).map((sec) => ({
+          title: sec.title,
+          rows: (sec.rows || []).map((row) => ({ title: row.title, description: row.description || "" })),
+        })),
+      };
+    }
+
+    const storedContent =
+      node.type === "text"  ? { text: d.message || "" } :
+      node.type === "media" ? { mediaUrl: d.url || "", caption: d.caption || "" } :
+      { text: d.body || "", interactive: interactiveData };
 
     // Store outgoing message
     await WhatsAppMessage.create({
@@ -238,11 +277,29 @@ const executeNode = async (session, flow, userInput) => {
       from: phoneNumberId,
       phoneNumberId,
       direction: "outgoing",
-      messageType: node.type === "text" ? "text" : "media",
+      messageType: storedMessageType,
       conversationId: session.contactPhone,
       messageTimestamp: new Date(),
-      content: node.data?.message ? { text: node.data.message } : {},
-    }).catch(() => {});
+      metaMessageId,
+      status: "sent",
+      content: storedContent,
+    }).catch((e) => console.error("[flowEngine] WhatsAppMessage.create failed:", e.message, "type:", storedMessageType));
+
+    // Push real-time WebSocket event so automation messages appear in chat immediately
+    console.log("[flowEngine] pushing WS for node type:", node.type, "storedMessageType:", storedMessageType, "interactiveData:", JSON.stringify(interactiveData));
+    await pushWsMessageToUser(session.companyAdmin.toString(), {
+      type: "whatsapp_message",
+      message: {
+        from: session.contactPhone,
+        id: metaMessageId || `flow_${Date.now()}`,
+        type: storedMessageType,
+        direction: "outgoing",
+        text: d.message || d.body || "",
+        interactive: interactiveData,
+        senderName: "Automation",
+        timestamp: String(Math.floor(Date.now() / 1000)),
+      },
+    });
 
     // If this is an interactive node, WAIT for user reply (don't advance yet)
     if (["interactiveButtons", "interactiveList"].includes(node.type)) {
@@ -323,12 +380,16 @@ const handleIncomingMessage = async (companyAdminId, fromPhone, messageType, mes
     let buttonId = null;
 
     if (messageType === "button") {
-      userAnswer = messageContent?.button?.text || messageContent?.text;
-      buttonId = messageContent?.button?.payload || userAnswer;
+      // content is spread flat: buttonText, buttonPayload (not nested under .button)
+      userAnswer = messageContent?.buttonText || messageContent?.button?.text || messageContent?.text;
+      buttonId = messageContent?.buttonPayload || messageContent?.button?.payload || userAnswer;
     } else if (messageType === "interactive") {
-      userAnswer = messageContent?.interactive?.button_reply?.title ||
+      // content is spread flat: interactiveTitle, interactiveId
+      userAnswer = messageContent?.interactiveTitle ||
+                   messageContent?.interactive?.button_reply?.title ||
                    messageContent?.interactive?.list_reply?.title;
-      buttonId = messageContent?.interactive?.button_reply?.id ||
+      buttonId = messageContent?.interactiveId ||
+                 messageContent?.interactive?.button_reply?.id ||
                  messageContent?.interactive?.list_reply?.id;
     } else {
       userAnswer = messageContent?.text?.body || messageContent?.text || String(messageContent || "");
