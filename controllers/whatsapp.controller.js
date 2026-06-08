@@ -9,6 +9,7 @@ const Contact = require("../models/contactModel");
 const fs = require("fs");
 const FormData = require("form-data");
 const Lead = require("../models/leadModel");
+const ConsentRequest = require("../models/consentRequestModel");
 const { downloadMetaMedia } = require("../services/metaMedia");
 const { uploadWhatsAppMediaToS3, uploadWhatsAppMediaProfileToS3 } = require("../utils/uploadWhatsAppMedia");
 const { createCampaignSchedule, deleteCampaignSchedule } = require("../services/awsScheduler");
@@ -1865,6 +1866,44 @@ exports.webhookReceive = async (req, res) => {
                     }
                 } catch (analyticsErr) {
                     console.error("[webhook:analytics] failed to track button click:", analyticsErr.message);
+                }
+            }
+
+            // ── Consent resolution: fire callback to external CRM when contact replies ──
+            if (messageType === "button" && content.buttonText) {
+                try {
+                    const pendingConsent = await ConsentRequest.findOne({
+                        companyAdminId: messageOwner._id,
+                        phone: msg.from,
+                        status: "pending"
+                    });
+
+                    if (pendingConsent) {
+                        const isYes = content.buttonText.toLowerCase() === pendingConsent.yesButtonText.toLowerCase();
+                        const resolvedStatus = isYes ? "yes" : "no";
+
+                        await ConsentRequest.findByIdAndUpdate(pendingConsent._id, {
+                            status: resolvedStatus,
+                            buttonText: content.buttonText,
+                            respondedAt: new Date()
+                        });
+
+                        // Fire-and-forget — do not await, CRM failure must not block webhook
+                        axios.post(pendingConsent.callbackUrl, {
+                            externalLeadId: pendingConsent.externalLeadId,
+                            phone:          pendingConsent.phone,
+                            consent:        resolvedStatus,
+                            buttonText:     content.buttonText,
+                            respondedAt:    new Date().toISOString(),
+                            consentId:      pendingConsent._id
+                        }, { timeout: 10000 }).catch(err =>
+                            console.error(`[consent:callback] POST to ${pendingConsent.callbackUrl} failed:`, err.message)
+                        );
+
+                        console.log(`[consent] resolved phone=${msg.from} status=${resolvedStatus}`);
+                    }
+                } catch (consentErr) {
+                    console.error("[consent] resolution error:", consentErr.message);
                 }
             }
 
