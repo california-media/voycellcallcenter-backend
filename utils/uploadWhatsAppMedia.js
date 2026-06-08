@@ -32,7 +32,7 @@ async function uploadWhatsAppMediaToS3({
   const ext = mimeType.split("/")[1] || "bin";
   const folder = MEDIA_FOLDER_MAP[messageType] || "others";
 
-  const key = `users/${userId}/whatsapp/chats/${folder}/${originalName}_${Date.now()}.${ext}`;
+  const key = `users/${userId}/whatsapp/chats/${folder}/${path.basename(originalName)}_${Date.now()}.${ext}`;
 
   await s3.send(
     new PutObjectCommand({

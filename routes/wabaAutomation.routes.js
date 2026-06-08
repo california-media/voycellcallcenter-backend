@@ -1,6 +1,17 @@
 const express = require("express");
 const router = express.Router();
 const { checkForAuthentication } = require("../middlewares/authentication");
+const multer = require("multer");
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 64 * 1024 * 1024 }, // 64 MB (WhatsApp video max)
+  fileFilter: (_req, file, cb) => {
+    const allowed = /^(image|video|audio)\//i.test(file.mimetype) ||
+      /^application\/(pdf|msword|vnd\.openxmlformats|vnd\.ms-excel|vnd\.ms-powerpoint)/.test(file.mimetype) ||
+      file.mimetype === "text/plain";
+    cb(null, allowed);
+  },
+});
 const br = require("../controllers/wabaBasicReplyController");
 const fl = require("../controllers/wabaFlowController");
 
@@ -20,5 +31,8 @@ router.delete("/flows/:id",              checkForAuthentication(), fl.remove);
 router.patch ("/flows/:id/toggle",       checkForAuthentication(), fl.toggle);
 router.get   ("/flows/:id/submissions",  checkForAuthentication(), fl.submissions);
 router.post  ("/flows/:id/trigger",      checkForAuthentication(), fl.manualTrigger);
+
+// ── Media Upload ───────────────────────────────────────
+router.post("/upload-media", checkForAuthentication(), upload.single("file"), fl.uploadMedia);
 
 module.exports = router;
