@@ -68,6 +68,7 @@ const deleteUserRoutes = require("./routes/deleteUserRoutes");
 const deleteAllTheDataBySuperAdminRoutes = require("./routes/deleteAllTheDataBySuperAdminRoutes");
 const getProfileEventRoutes = require("./routes/getProfileEventRoutes");
 const apiKeyRoutes = require("./routes/apiKeyRoutes");
+const externalRoutes = require("./routes/externalRoutes");
 const addEditTempleteRoutes = require("./routes/addEditTempleteRoutes");
 const whatsappRoutes = require("./routes/whatsapp.routes");
 const hubspotAuthRoutes = require("./routes/hubspot.routes");
@@ -266,6 +267,7 @@ app.use(
   zohoContactFetchRoutes
 );
 app.use("/api-key", checkForAuthentication(), apiKeyRoutes);
+app.use("/api/external", externalRoutes);
 
 
 // Admin routes
