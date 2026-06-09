@@ -3,6 +3,8 @@ const { checkForAuthentication } = require("../middlewares/authentication");
 const {
   generateApiKey,
   getCurrentApiKey,
+  generateStaticApiKey,
+  getStaticApiKey,
 } = require("../controllers/apiKeyController");
 
 const router = Router();
@@ -102,5 +104,9 @@ router.post("/generate", generateApiKey);
  *         description: Internal server error
  */
 router.get("/current", getCurrentApiKey);
+
+// Static token routes — for external CRM integrations (never expires)
+router.post("/external/generate", generateStaticApiKey);
+router.get("/external/current", getStaticApiKey);
 
 module.exports = router;
