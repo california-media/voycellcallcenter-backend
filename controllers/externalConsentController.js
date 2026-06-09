@@ -16,8 +16,13 @@ exports.getTemplates = async (req, res) => {
       return res.status(400).json({ success: false, message: "Company account not found" });
     }
 
+    const currentWabaId = companyAdmin.whatsappWaba?.wabaId;
+    if (!currentWabaId) {
+      return res.status(400).json({ success: false, message: "WABA not connected for this account" });
+    }
+
     const templates = await WabaTemplate.find(
-      { user: companyAdmin._id, status: "APPROVED" },
+      { user: companyAdmin._id, wabaId: currentWabaId, status: "APPROVED" },
       { name: 1, language: 1, category: 1, components: 1, createdAt: 1 }
     ).sort({ name: 1 }).lean();
 
