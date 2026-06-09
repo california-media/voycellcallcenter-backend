@@ -17,7 +17,7 @@ exports.getTemplates = async (req, res) => {
     }
 
     const templates = await WabaTemplate.find(
-      { user: companyAdmin._id, status: "approved" },
+      { user: companyAdmin._id, status: "APPROVED" },
       { name: 1, language: 1, category: 1, components: 1, createdAt: 1 }
     ).sort({ name: 1 }).lean();
 
@@ -70,7 +70,7 @@ exports.sendConsent = async (req, res) => {
     const template = await WabaTemplate.findOne({
       user: companyAdmin._id,
       name: templateName,
-      status: "approved"
+      status: "APPROVED"
     });
     if (!template) {
       return res.status(404).json({
