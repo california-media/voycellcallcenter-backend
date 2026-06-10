@@ -704,11 +704,18 @@ exports.sendEmailNotification = async (req, res) => {
         targetCompanyIds:   target === "specific" ? targetCompanyIds : [],
         targetCompanyNames,
         recipientCount:     allowed.length,
-        recipients: allowed.map((u) => ({
-          email:  u.email,
-          name:   [u.firstname, u.lastname].filter(Boolean).join(" ") || u.name || u.email,
-          userId: u._id,
-        })),
+        recipients: allowed.map((u) => {
+          const SKIP = new Set(["email", "name", "firstname", "lastname"]);
+          const extraData = u.data
+            ? Object.fromEntries(Object.entries(u.data).filter(([k]) => !SKIP.has(k.toLowerCase())))
+            : {};
+          return {
+            email:     u.email,
+            name:      [u.firstname, u.lastname].filter(Boolean).join(" ") || u.name || u.email,
+            extraData,
+            userId:    u._id,
+          };
+        }),
         fromEmail:  fromEmail || "noreply@voycell.com",
         fromName:   fromName  || "VOYCELL",
         createdBy:  req.user._id,

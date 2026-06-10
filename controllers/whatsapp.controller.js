@@ -358,6 +358,10 @@ exports.connectWhatsApp = async (req, res) => {
         /* ================================
            4️⃣ SAVE CONNECTION
         =================================*/
+        // Read old wabaId before overwriting — needed for stale template cleanup
+        const existingUser = await User.findById(req.user._id).select("whatsappWaba.wabaId").lean();
+        const oldWabaId = existingUser?.whatsappWaba?.wabaId;
+
         await User.findByIdAndUpdate(req.user._id, {
             whatsappWaba: {
                 isConnected: true,
@@ -368,6 +372,16 @@ exports.connectWhatsApp = async (req, res) => {
                 accessToken
             }
         });
+
+        // Delete stale templates from previous WABA account
+        if (oldWabaId && oldWabaId !== wabaId) {
+            try {
+                const deleted = await WabaTemplate.deleteMany({ user: req.user._id, wabaId: oldWabaId });
+                console.log(`[connectWhatsApp] cleaned up ${deleted.deletedCount} stale templates from old wabaId=${oldWabaId}`);
+            } catch (cleanupErr) {
+                console.warn("[connectWhatsApp] stale template cleanup failed (non-fatal):", cleanupErr.message);
+            }
+        }
 
         /* ================================
            5️⃣ SUBSCRIBE WABA TO APP WEBHOOK
@@ -1904,6 +1918,34 @@ exports.webhookReceive = async (req, res) => {
                     }
                 } catch (consentErr) {
                     console.error("[consent] resolution error:", consentErr.message);
+                }
+            } else if (messageType === "text" && content.text?.trim().toLowerCase() === "stop") {
+                try {
+                    const pendingConsent = await ConsentRequest.findOne({
+                        companyAdminId: messageOwner._id,
+                        phone: msg.from,
+                        status: "pending"
+                    });
+                    if (pendingConsent) {
+                        await ConsentRequest.findByIdAndUpdate(pendingConsent._id, {
+                            status: "no",
+                            buttonText: content.text.trim(),
+                            respondedAt: new Date()
+                        });
+                        axios.post(pendingConsent.callbackUrl, {
+                            externalLeadId: pendingConsent.externalLeadId,
+                            phone:          pendingConsent.phone,
+                            consent:        "no",
+                            buttonText:     content.text.trim(),
+                            respondedAt:    new Date().toISOString(),
+                            consentId:      pendingConsent._id
+                        }, { timeout: 10000 }).catch(err =>
+                            console.error(`[consent:callback] POST to ${pendingConsent.callbackUrl} failed:`, err.message)
+                        );
+                        console.log(`[consent] STOP received phone=${msg.from} status=no`);
+                    }
+                } catch (consentErr) {
+                    console.error("[consent] STOP resolution error:", consentErr.message);
                 }
             }
 

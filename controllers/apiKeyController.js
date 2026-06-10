@@ -64,7 +64,7 @@ const generateStaticApiKey = async (req, res) => {
       return res.status(404).json({ status: "error", message: "User not found" });
     }
 
-    const token = "voy_" + crypto.randomBytes(32).toString("hex");
+    const token = "voycell_" + crypto.randomBytes(32).toString("hex");
     await User.findByIdAndUpdate(userId, { externalApiKey: token });
 
     return res.status(200).json({
@@ -110,4 +110,27 @@ const getStaticApiKey = async (req, res) => {
   }
 };
 
-module.exports = { generateApiKey, getCurrentApiKey, generateStaticApiKey, getStaticApiKey };
+// Set/get external callback URL (internal UI use, JWT auth)
+const setExternalCallbackUrl = async (req, res) => {
+  try {
+    const { callbackUrl } = req.body;
+    if (!callbackUrl) {
+      return res.status(400).json({ status: "error", message: "callbackUrl is required" });
+    }
+    await User.findByIdAndUpdate(req.user._id, { externalCallbackUrl: callbackUrl });
+    return res.json({ status: "success", callbackUrl });
+  } catch (error) {
+    return res.status(500).json({ status: "error", message: error.message });
+  }
+};
+
+const getExternalCallbackUrl = async (req, res) => {
+  try {
+    const user = await User.findById(req.user._id).select("externalCallbackUrl").lean();
+    return res.json({ status: "success", callbackUrl: user?.externalCallbackUrl || null });
+  } catch (error) {
+    return res.status(500).json({ status: "error", message: error.message });
+  }
+};
+
+module.exports = { generateApiKey, getCurrentApiKey, generateStaticApiKey, getStaticApiKey, setExternalCallbackUrl, getExternalCallbackUrl };

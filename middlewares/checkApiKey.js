@@ -9,7 +9,7 @@ const checkApiKey = () => async (req, res, next) => {
 
   try {
     // Try static token first (DB lookup — never expires)
-    if (key.startsWith("voy_")) {
+    if (key.startsWith("voycell_")) {
       const user = await User.findOne({ externalApiKey: key }).select(
         "role createdByWhichCompanyAdmin whatsappWaba firstname lastname email externalApiKey"
       );

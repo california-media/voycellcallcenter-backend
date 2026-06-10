@@ -18,6 +18,7 @@ const emailLogSchema = new Schema(
       {
         email:     { type: String },
         name:      { type: String, default: "" },
+        extraData: { type: Schema.Types.Mixed, default: {} },
         userId:    { type: Schema.Types.ObjectId, ref: "User" },
       },
     ],

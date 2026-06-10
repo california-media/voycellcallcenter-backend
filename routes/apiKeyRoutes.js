@@ -5,6 +5,8 @@ const {
   getCurrentApiKey,
   generateStaticApiKey,
   getStaticApiKey,
+  setExternalCallbackUrl,
+  getExternalCallbackUrl,
 } = require("../controllers/apiKeyController");
 
 const router = Router();
@@ -108,5 +110,9 @@ router.get("/current", getCurrentApiKey);
 // Static token routes — for external CRM integrations (never expires)
 router.post("/external/generate", generateStaticApiKey);
 router.get("/external/current", getStaticApiKey);
+
+// Callback URL config — set from Voycell UI (JWT auth)
+router.post("/external/callback-url", setExternalCallbackUrl);
+router.get("/external/callback-url", getExternalCallbackUrl);
 
 module.exports = router;

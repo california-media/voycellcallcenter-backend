@@ -534,6 +534,7 @@ const userSchema = new Schema(
     // },
 
     externalApiKey: { type: String, index: true, sparse: true },
+    externalCallbackUrl: { type: String, default: null },
 
     whatsappWaba: {
       isConnected: { type: Boolean, default: false },

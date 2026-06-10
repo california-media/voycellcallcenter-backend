@@ -5,8 +5,11 @@ const WhatsAppMessage = require("../models/whatsappMessage");
 const ConsentRequest = require("../models/consentRequestModel");
 
 const resolveCompanyAdmin = async (user) => {
-  if (user.role === "companyAdmin" || user.role === "superadmin") return user;
-  return User.findById(user.createdByWhichCompanyAdmin);
+  if (user.role === "companyAdmin" || user.role === "superadmin") {
+    // Reload to ensure externalCallbackUrl is present (checkApiKey select may omit it)
+    return User.findById(user._id).lean();
+  }
+  return User.findById(user.createdByWhichCompanyAdmin).lean();
 };
 
 exports.getTemplates = async (req, res) => {
@@ -46,6 +49,36 @@ exports.getTemplates = async (req, res) => {
   }
 };
 
+exports.setConfig = async (req, res) => {
+  try {
+    const companyAdmin = await resolveCompanyAdmin(req.user);
+    if (!companyAdmin) {
+      return res.status(400).json({ success: false, message: "Company account not found" });
+    }
+    const { callbackUrl } = req.body;
+    if (!callbackUrl) {
+      return res.status(400).json({ success: false, message: "callbackUrl is required" });
+    }
+    await User.findByIdAndUpdate(companyAdmin._id, { externalCallbackUrl: callbackUrl });
+    return res.json({ success: true, message: "Config saved", callbackUrl });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+exports.getConfig = async (req, res) => {
+  try {
+    const companyAdmin = await resolveCompanyAdmin(req.user);
+    if (!companyAdmin) {
+      return res.status(400).json({ success: false, message: "Company account not found" });
+    }
+    const user = await User.findById(companyAdmin._id).select("externalCallbackUrl").lean();
+    return res.json({ success: true, callbackUrl: user.externalCallbackUrl || null });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: err.message });
+  }
+};
+
 exports.sendConsent = async (req, res) => {
   try {
     const {
@@ -58,16 +91,24 @@ exports.sendConsent = async (req, res) => {
       params = {}
     } = req.body;
 
-    if (!phone || !externalLeadId || !templateName || !callbackUrl) {
+    if (!phone || !externalLeadId || !templateName) {
       return res.status(400).json({
         success: false,
-        message: "phone, externalLeadId, templateName, callbackUrl are required"
+        message: "phone, externalLeadId, templateName are required"
       });
     }
 
     const companyAdmin = await resolveCompanyAdmin(req.user);
     if (!companyAdmin?.whatsappWaba) {
       return res.status(400).json({ success: false, message: "WABA not connected for this account" });
+    }
+
+    const resolvedCallbackUrl = callbackUrl || companyAdmin.externalCallbackUrl;
+    if (!resolvedCallbackUrl) {
+      return res.status(400).json({
+        success: false,
+        message: "callbackUrl required — either pass in request body or set via POST /api/external/config"
+      });
     }
 
     const { phoneNumberId, accessToken } = companyAdmin.whatsappWaba;
@@ -200,7 +241,7 @@ exports.sendConsent = async (req, res) => {
       phone,
       externalLeadId,
       templateName,
-      callbackUrl,
+      callbackUrl: resolvedCallbackUrl,
       yesButtonText,
       metaMessageId
     });
