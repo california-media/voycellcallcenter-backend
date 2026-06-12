@@ -194,6 +194,7 @@ app.use(
   contactAndLeadStatusPiplineRoutes
 );
 app.use("/task", checkForAuthentication(), addeditTaskRoutes);
+app.use("/api/internal", require("./routes/internalCaptureField.routes"));
 app.use("/tag", checkForAuthentication(), addedittagRoutes);
 app.use("/meeting", checkForAuthentication(), meetingRoutes);
 app.use("/getProfileEvent", checkForAuthentication(), getProfileEventRoutes);

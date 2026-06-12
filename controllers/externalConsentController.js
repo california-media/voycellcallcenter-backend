@@ -125,19 +125,6 @@ exports.sendConsent = async (req, res) => {
       });
     }
 
-    const existing = await ConsentRequest.findOne({
-      companyAdminId: companyAdmin._id,
-      phone,
-      status: "pending"
-    });
-    if (existing) {
-      return res.status(409).json({
-        success: false,
-        message: "A pending consent already exists for this phone number",
-        consentId: existing._id
-      });
-    }
-
     const components = [];
 
     const header = template.components.find(c => c.type === "HEADER");

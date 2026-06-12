@@ -1,4 +1,4 @@
-const { uploadWhatsAppMediaToS3 } = require("../utils/uploadWhatsAppMedia");
+const { uploadWhatsAppMediaToS3, deleteWhatsAppMediaFromS3 } = require("../utils/uploadWhatsAppMedia");
 const WabaFlow = require("../models/WabaFlow");
 const WabaFlowSession = require("../models/WabaFlowSession");
 const WabaFlowSubmission = require("../models/WabaFlowSubmission");
@@ -37,9 +37,9 @@ exports.get = async (req, res) => {
 exports.create = async (req, res) => {
   try {
     const companyAdmin = await getCompanyAdminId(req.user._id);
-    const { name, description, nodes, edges } = req.body;
+    const { name, description, nodes, edges, cancelKeyword } = req.body;
     if (!name) return res.status(400).json({ success: false, message: "name required" });
-    const flow = await WabaFlow.create({ companyAdmin, name, description, nodes: nodes || [], edges: edges || [] });
+    const flow = await WabaFlow.create({ companyAdmin, name, description, nodes: nodes || [], edges: edges || [], cancelKeyword: cancelKeyword || "" });
     res.status(201).json({ success: true, data: flow });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
@@ -160,6 +160,17 @@ exports.uploadMedia = async (req, res) => {
       originalName: req.file.originalname,
     });
     res.json({ success: true, url });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+exports.deleteMedia = async (req, res) => {
+  try {
+    const { url } = req.body;
+    if (!url) return res.status(400).json({ success: false, message: "url is required" });
+    await deleteWhatsAppMediaFromS3(url);
+    res.json({ success: true });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
   }

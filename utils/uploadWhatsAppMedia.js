@@ -100,4 +100,17 @@ async function uploadWhatsAppMediaProfileToS3({
 }
 
 
-module.exports = { uploadWhatsAppMediaToS3, uploadWhatsAppMediaTemplateToS3, uploadWhatsAppMediaProfileToS3 };
+async function deleteWhatsAppMediaFromS3(url) {
+  try {
+    // Extract S3 key from URL: https://bucket.s3.region.amazonaws.com/key
+    const urlObj = new URL(url);
+    const key = urlObj.pathname.replace(/^\//, "");
+    if (!key) return;
+    const { DeleteObjectCommand } = require("@aws-sdk/client-s3");
+    await s3.send(new DeleteObjectCommand({ Bucket: WABA_BUCKET, Key: key }));
+  } catch {
+    // Best-effort — don't throw
+  }
+}
+
+module.exports = { uploadWhatsAppMediaToS3, uploadWhatsAppMediaTemplateToS3, uploadWhatsAppMediaProfileToS3, deleteWhatsAppMediaFromS3 };

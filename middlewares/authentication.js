@@ -35,6 +35,16 @@ const User = require("../models/userModel");
 
 const checkForAuthentication = () => {
   return async (req, res, next) => {
+    // Internal service bypass — used by wabaFlowEngine for server-to-server calls
+    if (req.headers["x-internal-service"] === "wabaFlowEngine") {
+      const userId = req.headers["x-user-id"];
+      if (!userId) return res.status(401).json({ message: "Unauthorized: Missing x-user-id" });
+      const user = await User.findById(userId).lean();
+      if (!user) return res.status(401).json({ message: "Unauthorized: User not found" });
+      req.user = user;
+      return next();
+    }
+
     const authHeader = req.headers["authorization"];
 
     if (!authHeader) {

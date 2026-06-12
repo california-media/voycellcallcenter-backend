@@ -152,6 +152,7 @@ const addEditContactisLeads = async (req, res) => {
       twitter,
       facebook,
       website,
+      notes,
     } = req.body;
 
     const isLeadReq = category.toLowerCase() === "lead";
@@ -447,6 +448,7 @@ const addEditContactisLeads = async (req, res) => {
         twitter: twitter || old.twitter,
         facebook: facebook || old.facebook,
         website: website || old.website,
+        notes: notes || old.notes,
         createdBy: old.createdBy,
         isLead: isLeadReq,
         status: newStatus,
@@ -489,6 +491,7 @@ const addEditContactisLeads = async (req, res) => {
       twitter: twitter,
       facebook: facebook,
       website: website,
+      notes: notes,
       isFavourite: req.body.isFavourite,
     };
 

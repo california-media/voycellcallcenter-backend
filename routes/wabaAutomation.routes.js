@@ -33,6 +33,7 @@ router.get   ("/flows/:id/submissions",  checkForAuthentication(), fl.submission
 router.post  ("/flows/:id/trigger",      checkForAuthentication(), fl.manualTrigger);
 
 // ── Media Upload ───────────────────────────────────────
-router.post("/upload-media", checkForAuthentication(), upload.single("file"), fl.uploadMedia);
+router.post  ("/upload-media", checkForAuthentication(), upload.single("file"), fl.uploadMedia);
+router.delete("/upload-media", checkForAuthentication(), fl.deleteMedia);
 
 module.exports = router;

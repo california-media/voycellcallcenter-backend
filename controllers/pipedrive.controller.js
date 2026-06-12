@@ -125,6 +125,50 @@ exports.pipedriveCallback = async (req, res) => {
   }
 };
 
+exports.exchangePipedriveCode = async (req, res) => {
+  const { code } = req.body;
+  const PIPEDRIVE_REDIRECT_URI = process.env.PIPEDRIVE_REDIRECT_URI;
+
+  if (!code) {
+    return res.status(400).json({ status: "error", message: "Authorization code required" });
+  }
+
+  try {
+    const user = await User.findById(req.user._id);
+    if (!user) return res.status(404).json({ status: "error", message: "User not found" });
+
+    const tokens = await oauth.getTokens({ code, redirectUri: PIPEDRIVE_REDIRECT_URI });
+
+    user.pipedrive = {
+      ...user.pipedrive,
+      accessToken: tokens.access_token,
+      refreshToken: tokens.refresh_token,
+      isConnected: true,
+      apiBaseUrl: tokens.api_domain || "https://api.pipedrive.com",
+      tokenExpiresAt: new Date(Date.now() + tokens.expires_in * 1000),
+    };
+    await user.save();
+
+    const pipedriveUser = await getPipedriveCurrentUser(user);
+    await User.findByIdAndUpdate(user._id, {
+      "pipedrive.userId": String(pipedriveUser.id),
+      "pipedrive.email": pipedriveUser.email,
+      "pipedrive.companyDomain": pipedriveUser.company_domain,
+    });
+
+    return res.json({
+      status: "success",
+      message: "Pipedrive Connected",
+      pipedriveConnected: true,
+      pipedriveUserId: pipedriveUser.id,
+      pipedriveEmail: pipedriveUser.email,
+    });
+  } catch (err) {
+    console.error("[Pipedrive Exchange] Error:", err?.response?.data || err.message);
+    return res.status(500).json({ status: "error", message: "Pipedrive OAuth failed", error: err.message });
+  }
+};
+
 exports.disconnectPipedrive = async (req, res) => {
   const userId = req.user._id;
 

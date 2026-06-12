@@ -8,7 +8,7 @@ const nodeSchema = new mongoose.Schema({
     enum: [
       "trigger",
       "text", "media", "interactiveButtons", "interactiveList",
-      "delay",
+      "delay", "captureInput",
       "addToGroup", "removeFromGroup", "updateContact",
       "sendEmail", "webhook",
     ],
@@ -42,12 +42,13 @@ const edgeSchema = new mongoose.Schema({
 }, { _id: false });
 
 const WabaFlowSchema = new mongoose.Schema({
-  companyAdmin: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true, index: true },
-  name:         { type: String, required: true },
-  description:  { type: String },
-  nodes:        { type: [nodeSchema], default: [] },
-  edges:        { type: [edgeSchema], default: [] },
-  isActive:     { type: Boolean, default: false },
+  companyAdmin:  { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true, index: true },
+  name:          { type: String, required: true },
+  description:   { type: String },
+  nodes:         { type: [nodeSchema], default: [] },
+  edges:         { type: [edgeSchema], default: [] },
+  isActive:      { type: Boolean, default: false },
+  cancelKeyword: { type: String, default: "" },
 }, { timestamps: true });
 
 module.exports = mongoose.model("WabaFlow", WabaFlowSchema);

@@ -1720,7 +1720,7 @@ exports.webhookReceive = async (req, res) => {
         }
 
         if (!value) {
-            return { statusCode: 200 };
+            return res.sendStatus(200);
         }
 
         console.log("valueasdfgh", value);
@@ -1728,18 +1728,18 @@ exports.webhookReceive = async (req, res) => {
         const phoneNumberId = value?.metadata?.phone_number_id?.toString();
 
         if (!Array.isArray(value.messages) || value.messages.length === 0) {
-            return { statusCode: 200 };
+            return res.sendStatus(200);
         }
 
         // 1️⃣ Find ALL users (admin + agents)
         const users = await User.find({
             "whatsappWaba.phoneNumberId": phoneNumberId
-        }).select("_id role whatsappWaba accessToken");
+        }).select("_id role whatsappWaba accessToken externalCallbackUrl");
 
         console.log("usersasdfgh", users);
 
         if (!users.length) {
-            return { statusCode: 200 };
+            return res.sendStatus(200);
         }
 
         // 2️⃣ Find company admin (message owner)
@@ -1755,7 +1755,7 @@ exports.webhookReceive = async (req, res) => {
             users.find(u => u.role === "superadmin");
 
         if (!messageOwner) {
-            return { statusCode: 200 };
+            return res.sendStatus(200);
         }
 
         console.log("messageOwner", messageOwner);
@@ -1886,11 +1886,10 @@ exports.webhookReceive = async (req, res) => {
             // ── Consent resolution: fire callback to external CRM when contact replies ──
             if (messageType === "button" && content.buttonText) {
                 try {
-                    const pendingConsent = await ConsentRequest.findOne({
-                        companyAdminId: messageOwner._id,
-                        phone: msg.from,
-                        status: "pending"
-                    });
+                    const consentQuery = msg.context?.id
+                        ? { companyAdminId: messageOwner._id, metaMessageId: msg.context.id, status: "pending" }
+                        : { companyAdminId: messageOwner._id, phone: msg.from, status: "pending" };
+                    const pendingConsent = await ConsentRequest.findOne(consentQuery).sort({ createdAt: -1 });
 
                     if (pendingConsent) {
                         const isYes = content.buttonText.toLowerCase() === pendingConsent.yesButtonText.toLowerCase();
@@ -1903,7 +1902,8 @@ exports.webhookReceive = async (req, res) => {
                         });
 
                         // Fire-and-forget — do not await, CRM failure must not block webhook
-                        axios.post(pendingConsent.callbackUrl, {
+                        const consentCallbackUrl = messageOwner.externalCallbackUrl;
+                        axios.post(consentCallbackUrl, {
                             externalLeadId: pendingConsent.externalLeadId,
                             phone:          pendingConsent.phone,
                             consent:        resolvedStatus,
@@ -1911,7 +1911,7 @@ exports.webhookReceive = async (req, res) => {
                             respondedAt:    new Date().toISOString(),
                             consentId:      pendingConsent._id
                         }, { timeout: 10000 }).catch(err =>
-                            console.error(`[consent:callback] POST to ${pendingConsent.callbackUrl} failed:`, err.message)
+                            console.error(`[consent:callback] POST to ${consentCallbackUrl} failed:`, err.message)
                         );
 
                         console.log(`[consent] resolved phone=${msg.from} status=${resolvedStatus}`);
@@ -1925,14 +1925,15 @@ exports.webhookReceive = async (req, res) => {
                         companyAdminId: messageOwner._id,
                         phone: msg.from,
                         status: "pending"
-                    });
+                    }).sort({ createdAt: -1 });
                     if (pendingConsent) {
                         await ConsentRequest.findByIdAndUpdate(pendingConsent._id, {
                             status: "no",
                             buttonText: content.text.trim(),
                             respondedAt: new Date()
                         });
-                        axios.post(pendingConsent.callbackUrl, {
+                        const stopCallbackUrl = messageOwner.externalCallbackUrl;
+                        axios.post(stopCallbackUrl, {
                             externalLeadId: pendingConsent.externalLeadId,
                             phone:          pendingConsent.phone,
                             consent:        "no",
@@ -1940,7 +1941,7 @@ exports.webhookReceive = async (req, res) => {
                             respondedAt:    new Date().toISOString(),
                             consentId:      pendingConsent._id
                         }, { timeout: 10000 }).catch(err =>
-                            console.error(`[consent:callback] POST to ${pendingConsent.callbackUrl} failed:`, err.message)
+                            console.error(`[consent:callback] POST to ${stopCallbackUrl} failed:`, err.message)
                         );
                         console.log(`[consent] STOP received phone=${msg.from} status=no`);
                     }
@@ -1959,7 +1960,7 @@ exports.webhookReceive = async (req, res) => {
               // Pass both parsed content AND raw msg so engine can read text either way
               const enginePayload = { ...content, _raw: msg, _msgText: messageType === "text" ? (msg.text?.body || content.text || "") : "" };
               console.log(`[flowEngine] calling handleIncomingMessage companyAdminId=${companyAdminId} from=${msg.from} type=${messageType} msgText="${enginePayload._msgText}"`);
-              await handleIncomingMessage(companyAdminId, msg.from, messageType, enginePayload);
+              await handleIncomingMessage(companyAdminId, msg.from, messageType, enginePayload, senderName);
             } catch (flowErr) {
               console.error("[flowEngine] error:", flowErr.message, flowErr.stack);
             }

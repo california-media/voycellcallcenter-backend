@@ -20,7 +20,7 @@ exports.generateScriptTag = async (req, res) => {
     if (user?.PBXDetails?.PBX_EXTENSION_NUMBER) {
       pushExt(user.PBXDetails.PBX_EXTENSION_NUMBER, user.PBXDetails.assignedDeviceId);
     }
-    (user?.assignedExtensions || []).forEach((e) => pushExt(e.extensionNumber, e.assignedDeviceId));
+    (user?.assignedExtensions || []).filter((e) => e.enabled !== false).forEach((e) => pushExt(e.extensionNumber, e.assignedDeviceId));
 
     // Also include extensions assigned to agents under this company admin
     const agents = await User.find({ createdByWhichCompanyAdmin: user._id, role: "user" })
@@ -31,6 +31,7 @@ exports.generateScriptTag = async (req, res) => {
         pushExt(agent.PBXDetails.PBX_EXTENSION_NUMBER, agent.PBXDetails.assignedDeviceId);
       }
       for (const e of agent.assignedExtensions || []) {
+        if (e.enabled === false) continue;
         pushExt(e.extensionNumber, e.assignedDeviceId);
       }
     }
@@ -49,15 +50,20 @@ exports.generateScriptTag = async (req, res) => {
     }
 
     // Resolve which extension to use for this script
+    // Priority: requested → saved favourite → first available
     const requestedExt = req.body.selectedExtensionNumber
       ? String(req.body.selectedExtensionNumber)
       : null;
-    let activeExt = requestedExt
-      ? availableExts.find((e) => e.extensionNumber === requestedExt)
-      : availableExts[0];
-    console.log(`[generateScript] requestedExt=${requestedExt} activeExt=${activeExt?.extensionNumber || "NOT FOUND"}`);
+    const savedFavourite = user.popupSettings?.selectedExtensionNumber
+      ? String(user.popupSettings.selectedExtensionNumber)
+      : null;
+    let activeExt =
+      (requestedExt && availableExts.find((e) => e.extensionNumber === requestedExt)) ||
+      (savedFavourite && availableExts.find((e) => e.extensionNumber === savedFavourite)) ||
+      availableExts[0];
+    console.log(`[generateScript] requestedExt=${requestedExt} savedFavourite=${savedFavourite} activeExt=${activeExt?.extensionNumber || "NOT FOUND"}`);
     if (!activeExt) {
-      return res.status(400).json({ error: `Extension ${requestedExt} not found. Available: ${availableExts.map(e => e.extensionNumber).join(", ")}` });
+      return res.status(400).json({ error: `No available extensions found.` });
     }
 
     const pbxDeviceId = activeExt.assignedDeviceId;

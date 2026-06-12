@@ -4,6 +4,7 @@
  */
 
 const axios = require("axios");
+const mongoose = require("mongoose");
 const User = require("../models/userModel");
 const WabaFlow = require("../models/WabaFlow");
 const WabaFlowSession = require("../models/WabaFlowSession");
@@ -43,7 +44,7 @@ const sendWabaMessage = async (phoneNumberId, accessToken, to, payload) => {
   const { data } = await axios.post(
     `https://graph.facebook.com/v19.0/${phoneNumberId}/messages`,
     { messaging_product: "whatsapp", recipient_type: "individual", to, ...payload },
-    { headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" } }
+    { headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" }, timeout: 20000 }
   );
   return data;
 };
@@ -126,7 +127,7 @@ const buildPayload = (node) => {
 /* ─────────────────────────────────────────────
    EXECUTE ACTION NODES (no message sent)
 ───────────────────────────────────────────── */
-const executeActionNode = async (node, session) => {
+const executeActionNode = async (node, session, flow) => {
   const d = node.data || {};
 
   if (node.type === "delay") return; // handled by scheduler — just move forward
@@ -138,20 +139,26 @@ const executeActionNode = async (node, session) => {
     if (Model) {
       await Model.model.findOneAndUpdate(
         { _id: Model.recordId },
-        { $addToSet: { tags: { tag_id: tagId, tag: tagName || "", emoji: "🏷️", order: 0, globalOrder: 0 } } }
+        {
+          $addToSet: { tags: { tag_id: tagId, tag: tagName || "", emoji: "🏷️", order: 0, globalOrder: 0 } },
+          $push: { activities: { action: "Added to group", type: "whatsapp", title: `Added to group "${tagName || tagId}"`, description: `Via automation flow: ${flow?.name || "automation"}`, timestamp: new Date() } },
+        }
       );
     }
     return;
   }
 
   if (node.type === "removeFromGroup") {
-    const { tagId } = d;
+    const { tagId, tagName } = d;
     if (!tagId) return;
     const Model = await resolveContactModel(session.contactPhone, session.companyAdmin);
     if (Model) {
       await Model.model.findOneAndUpdate(
         { _id: Model.recordId },
-        { $pull: { tags: { tag_id: tagId } } }
+        {
+          $pull: { tags: { tag_id: tagId } },
+          $push: { activities: { action: "Removed from group", type: "whatsapp", title: `Removed from group "${tagName || tagId}"`, description: `Via automation flow: ${flow?.name || "automation"}`, timestamp: new Date() } },
+        }
       );
     }
     return;
@@ -162,10 +169,12 @@ const executeActionNode = async (node, session) => {
     if (!field) return;
     const rec = await resolveContactModel(session.contactPhone, session.companyAdmin);
     if (rec) {
-      if (field === "status") {
-        await rec.model.findOneAndUpdate({ _id: rec.recordId }, { $set: { status: value } });
-      } else if (field === "notes") {
-        await rec.model.findOneAndUpdate({ _id: rec.recordId }, { $push: { notes: { note: value, createdAt: new Date() } } });
+      if (field === "notes") {
+        await rec.model.findOneAndUpdate({ _id: rec.recordId }, [{ $set: { notes: { $concat: [
+          { $ifNull: ["$notes", ""] },
+          { $cond: [{ $gt: [{ $strLenCP: { $ifNull: ["$notes", ""] } }, 0] }, "\n", ""] },
+          value
+        ] } } }]);
       } else {
         await rec.model.findOneAndUpdate({ _id: rec.recordId }, { $set: { [field]: value } });
       }
@@ -174,7 +183,49 @@ const executeActionNode = async (node, session) => {
   }
 
   if (node.type === "sendEmail") {
-    // TODO: plug into existing email service if needed
+    const { subject, body, emailProvider, fromEmail, toEmail } = d;
+    console.log(`[flowEngine] sendEmail node hit — provider=${emailProvider} toEmail=${toEmail || "(contact email)"}`);
+
+    if (!subject || !body || !emailProvider) {
+      console.warn("[flowEngine] sendEmail skipped — missing subject/body/emailProvider");
+      return;
+    }
+
+    const adminUser = await User.findById(session.companyAdmin);
+    const senderName = `${adminUser?.firstname || ""} ${adminUser?.lastname || ""}`.trim();
+
+    const rec = await resolveContactModel(session.contactPhone, session.companyAdmin);
+    let contact = null;
+    if (rec) {
+      const RecordModel = rec.type === "contact" ? Contact : Lead;
+      contact = await RecordModel.findById(rec.recordId).lean();
+    }
+
+    const replace = (str) => (str || "")
+      .replace(/{{firstname}}/g, contact?.firstname || "")
+      .replace(/{{lastname}}/g, contact?.lastname || "")
+      .replace(/{{email}}/g, contact?.emailAddresses?.[0] || "")
+      .replace(/{{phone}}/g, session.contactPhone || "")
+      .replace(/{{designation}}/g, contact?.designation || "")
+      .replace(/{{senderName}}/g, senderName);
+
+    const finalSubject = replace(subject);
+    const finalBody = replace(body);
+    const recipient = toEmail || contact?.emailAddresses?.[0];
+    if (!recipient) {
+      console.warn("[flowEngine] sendEmail skipped — no recipient (contact has no email and toEmail not set)");
+      return;
+    }
+
+    console.log(`[flowEngine] sendEmail attempting — provider=${emailProvider} to=${recipient} subject="${finalSubject}"`);
+
+    try {
+      const { sendEmailForUser } = require("../utils/sendEmailForUser");
+      await sendEmailForUser(adminUser, { emailProvider, to: recipient, subject: finalSubject, html: finalBody });
+      console.log(`[flowEngine] sendEmail SUCCESS — provider=${emailProvider} to=${recipient}`);
+    } catch (e) {
+      console.error(`[flowEngine] sendEmail FAILED — provider=${emailProvider} to=${recipient} error:`, e.message);
+    }
     return;
   }
 
@@ -313,9 +364,17 @@ const executeNode = async (session, flow, userInput) => {
     return;
   }
 
+  // captureInput: pause and wait for user's next reply (field saved in handleIncomingMessage)
+  if (node.type === "captureInput") {
+    console.log(`[flowEngine] captureInput node — waiting for user reply, field="${node.data?.field}"`);
+    session.lastActivityAt = new Date();
+    await session.save();
+    return;
+  }
+
   // Action nodes
   if (["delay", "addToGroup", "removeFromGroup", "updateContact", "sendEmail", "webhook"].includes(node.type)) {
-    await executeActionNode(node, session);
+    await executeActionNode(node, session, flow);
     await advanceSession(session, flow, node, null);
     return;
   }
@@ -358,10 +417,64 @@ const advanceSession = async (session, flow, currentNode, userInput) => {
 };
 
 /* ─────────────────────────────────────────────
+   SAVE CAPTURED FIELD — calls internal API for dynamic error messages
+───────────────────────────────────────────── */
+const INTERNAL_API_BASE = process.env.INTERNAL_API_BASE || "https://nf6fp9tcn6.execute-api.eu-north-1.amazonaws.com";
+
+const saveCapturedField = async (session, field, value, meta = {}) => {
+  console.log(`[captureInput] saveCapturedField called — field="${field}" value="${value}" phone=${session.contactPhone}`);
+
+  if (!field) {
+    console.warn("[captureInput] SKIP — no field configured on node");
+    return { ok: false, message: "No field configured on this node." };
+  }
+  if (field !== "attachment" && (!value || !String(value).trim())) {
+    console.warn(`[captureInput] SKIP — empty value for field="${field}"`);
+    return { ok: false, message: "Please send a valid reply." };
+  }
+
+  const rec = await resolveContactModel(session.contactPhone, session.companyAdmin);
+  if (!rec) {
+    console.error(`[captureInput] FAILED — no contact/lead found for phone="${session.contactPhone}" companyAdmin=${session.companyAdmin}`);
+    return { ok: false, message: "Contact not found." };
+  }
+  console.log(`[captureInput] found ${rec.type} id=${rec.recordId}`);
+
+  try {
+    await axios.post(
+      `${INTERNAL_API_BASE}/api/internal/capture-field`,
+      {
+        contact_id: rec.recordId.toString(),
+        category: rec.type,
+        field,
+        value,
+        fileName: meta.fileName,
+        fileSize: meta.fileSize,
+        mimeType: meta.mimeType,
+      },
+      {
+        headers: {
+          "x-internal-service": "wabaFlowEngine",
+          "x-user-id": session.companyAdmin.toString(),
+          "Content-Type": "application/json",
+        },
+        timeout: 10000,
+      }
+    );
+    console.log(`[captureInput] API save OK — field="${field}"`);
+    return { ok: true };
+  } catch (err) {
+    const apiMessage = err.response?.data?.message || err.message || "Failed to save.";
+    console.error(`[captureInput] API save FAILED — field="${field}" status=${err.response?.status} message="${apiMessage}"`);
+    return { ok: false, message: apiMessage };
+  }
+};
+
+/* ─────────────────────────────────────────────
    HANDLE INCOMING USER MESSAGE
    Called from webhook handler
 ───────────────────────────────────────────── */
-const handleIncomingMessage = async (companyAdminId, fromPhone, messageType, messageContent) => {
+const handleIncomingMessage = async (companyAdminId, fromPhone, messageType, messageContent, senderName = "") => {
   // 1. Check for active flow session
   const session = await WabaFlowSession.findOne({
     companyAdmin: companyAdminId,
@@ -372,6 +485,30 @@ const handleIncomingMessage = async (companyAdminId, fromPhone, messageType, mes
   if (session) {
     const flow = await WabaFlow.findById(session.flow);
     if (!flow) return;
+
+    // ── Cancel keyword check ──────────────────────────────────
+    const rawText = (messageContent?.text?.body || messageContent?.text || messageContent?._msgText || "").trim().toLowerCase();
+    const DEFAULT_CANCEL_KEYWORDS = ["cancel", "stop", "exit"];
+    const flowCancelKeyword = flow.cancelKeyword?.trim().toLowerCase();
+    const isCancelMessage = DEFAULT_CANCEL_KEYWORDS.includes(rawText) || (flowCancelKeyword && rawText === flowCancelKeyword);
+
+    if (isCancelMessage) {
+      console.log(`[flowEngine] cancel keyword received="${rawText}" — ending session for ${fromPhone}`);
+      await endSession(session, flow, "cancelled");
+      try {
+        const companyAdmin = await User.findById(companyAdminId).select("whatsappWaba").lean();
+        const { phoneNumberId, accessToken } = companyAdmin?.whatsappWaba || {};
+        if (phoneNumberId && accessToken) {
+          await sendWabaMessage(phoneNumberId, accessToken, fromPhone, {
+            type: "text",
+            text: { body: "You have exited the flow. Type your message anytime to start again." },
+          });
+        }
+      } catch (e) {
+        console.error("[flowEngine] failed to send cancel confirmation:", e.message);
+      }
+      return;
+    }
 
     const currentNode = flow.nodes.find((n) => n.id === session.currentNodeId);
 
@@ -408,6 +545,93 @@ const handleIncomingMessage = async (companyAdminId, fromPhone, messageType, mes
       await session.save();
     }
 
+    // ── interactiveButtons / interactiveList guard ────────────────
+    // If session is paused at a button/list node and user sends plain text → resend and stay
+    if (
+      ["interactiveButtons", "interactiveList"].includes(currentNode?.type) &&
+      messageType === "text"
+    ) {
+      console.log(`[flowEngine] text received while waiting for button reply — resending node type=${currentNode.type} phone=${fromPhone}`);
+      try {
+        const companyAdmin = await User.findById(companyAdminId).select("whatsappWaba").lean();
+        const { phoneNumberId, accessToken } = companyAdmin?.whatsappWaba || {};
+        if (phoneNumberId && accessToken) {
+          const payload = buildPayload(currentNode);
+          if (payload) {
+            await sendWabaMessage(phoneNumberId, accessToken, fromPhone, payload);
+          }
+          await sendWabaMessage(phoneNumberId, accessToken, fromPhone, {
+            type: "text",
+            text: { body: "Please select one of the options above." },
+          });
+        }
+      } catch (e) {
+        console.error("[flowEngine] failed to resend buttons:", e.message);
+      }
+      session.lastActivityAt = new Date();
+      await session.save();
+      return;
+    }
+
+    // If current node is captureInput, save the user's reply to the chosen field
+    if (currentNode?.type === "captureInput") {
+      const captureField = currentNode.data?.field;
+      const rejectionOverride = currentNode.data?.rejectionMessage?.trim();
+      console.log(`[captureInput] node hit — field="${captureField}" userAnswer="${userAnswer}" nodeId=${currentNode.id}`);
+
+      let saveResult = { ok: true };
+
+      if (captureField === "attachment") {
+        const mediaUrl = messageContent?.mediaUrl;
+        if (mediaUrl) {
+          const fileSize = messageContent?.fileSize || 0;
+          const maxSizeMB = currentNode.data?.maxSizeMB;
+          if (maxSizeMB && fileSize > maxSizeMB * 1024 * 1024) {
+            console.warn(`[captureInput] attachment REJECTED — size=${fileSize}B exceeds limit=${maxSizeMB}MB`);
+            saveResult = { ok: false, message: rejectionOverride || `File too large. Maximum allowed size is ${maxSizeMB} MB.` };
+          } else {
+            saveResult = await saveCapturedField(session, "attachment", mediaUrl, {
+              fileName: messageContent?.fileName || `attachment_${Date.now()}`,
+              fileSize,
+              mimeType: messageContent?.mimeType || "",
+            });
+          }
+        } else {
+          console.warn(`[captureInput] attachment field — no mediaUrl in message type=${messageType}`);
+          saveResult = { ok: false, message: rejectionOverride || "Please send an image, document, or video." };
+        }
+      } else if (userAnswer) {
+        saveResult = await saveCapturedField(session, captureField, userAnswer);
+      } else {
+        console.warn("[captureInput] no userAnswer extracted — message type:", messageType);
+        saveResult = { ok: false, message: rejectionOverride || "Could not read your reply. Please try again." };
+      }
+
+      // Send rejection message back to user if save failed
+      if (!saveResult.ok) {
+        const errorMsg = rejectionOverride || saveResult.message || "Could not save your reply. Please try again.";
+        console.log(`[captureInput] sending rejection message to ${session.contactPhone}: "${errorMsg}"`);
+        try {
+          const companyAdmin = await User.findById(session.companyAdmin).select("whatsappWaba").lean();
+          const { phoneNumberId, accessToken } = companyAdmin?.whatsappWaba || {};
+          if (phoneNumberId && accessToken) {
+            await sendWabaMessage(phoneNumberId, accessToken, session.contactPhone, {
+              type: "text",
+              text: { body: errorMsg },
+            });
+          } else {
+            console.warn("[captureInput] missing WABA credentials — cannot send rejection message");
+          }
+        } catch (sendErr) {
+          console.error("[captureInput] failed to send rejection message:", sendErr.message);
+        }
+        // Don't advance — stay on this node so user can retry
+        session.lastActivityAt = new Date();
+        await session.save();
+        return;
+      }
+    }
+
     // Advance to next node based on button id (for branching) or just next
     await advanceSession(session, flow, currentNode, buttonId || userAnswer);
     return;
@@ -419,7 +643,7 @@ const handleIncomingMessage = async (companyAdminId, fromPhone, messageType, mes
   // 3. Check if any active flow has a keyword trigger matching this message
   const msgText = messageContent?._msgText || messageContent?.text?.body || messageContent?.text || "";
   if (msgText) {
-    await checkFlowKeywordTrigger(companyAdminId, fromPhone, msgText);
+    await checkFlowKeywordTrigger(companyAdminId, fromPhone, msgText, senderName);
   }
 };
 
@@ -524,7 +748,7 @@ const handleBasicReply = async (companyAdminId, fromPhone, messageContent) => {
 /* ─────────────────────────────────────────────
    KEYWORD TRIGGER FOR FULL FLOWS
 ───────────────────────────────────────────── */
-const checkFlowKeywordTrigger = async (companyAdminId, fromPhone, msgText) => {
+const checkFlowKeywordTrigger = async (companyAdminId, fromPhone, msgText, senderName = "") => {
   const flows = await WabaFlow.find({ companyAdmin: companyAdminId, isActive: true });
 
   for (const flow of flows) {
@@ -539,7 +763,7 @@ const checkFlowKeywordTrigger = async (companyAdminId, fromPhone, msgText) => {
     if (!matches) continue;
 
     // Start session
-    await startFlowSession(flow, companyAdminId, fromPhone);
+    await startFlowSession(flow, companyAdminId, fromPhone, senderName);
     break;
   }
 };
@@ -547,7 +771,7 @@ const checkFlowKeywordTrigger = async (companyAdminId, fromPhone, msgText) => {
 /* ─────────────────────────────────────────────
    START A FLOW SESSION
 ───────────────────────────────────────────── */
-const startFlowSession = async (flow, companyAdminId, phone) => {
+const startFlowSession = async (flow, companyAdminId, phone, senderName = "") => {
   // Kill existing active sessions
   await WabaFlowSession.updateMany(
     { companyAdmin: companyAdminId, contactPhone: phone, status: "active" },
@@ -566,6 +790,43 @@ const startFlowSession = async (flow, companyAdminId, phone) => {
     currentNodeId: firstNodeId,
     status: "active",
   });
+
+  // Ensure a contact record exists so action nodes (addToGroup, updateContact, etc.) have a record to write to
+  const existing = await resolveContactModel(phone, companyAdminId);
+  const displayName = senderName || phone;
+  if (!existing) {
+    const digits = phone.replace(/\D/g, "");
+    const newLeadId = new mongoose.Types.ObjectId();
+    console.log("[flowEngine] creating new lead with contact_id:", newLeadId.toString());
+    await Lead.create({
+      _id: newLeadId,
+      contact_id: newLeadId,
+      phoneNumbers: [{ number: digits }],
+      createdBy: companyAdminId,
+      firstname: displayName,
+      isWabaChat: true,
+      activities: [{ action: "Lead created", type: "whatsapp", title: `Contact created by WhatsApp automation: ${flow.name}`, description: `New lead auto-created from WhatsApp message`, timestamp: new Date() }],
+    });
+  } else {
+    const RecordModel = existing.type === "contact" ? Contact : Lead;
+    if (existing.type === "contact" && senderName) {
+      await Contact.updateOne(
+        { _id: existing.recordId, $or: [{ firstname: { $in: [phone, phone.replace(/\D/g, "")] } }, { firstname: { $exists: false } }, { firstname: "" }] },
+        { $set: { firstname: senderName } }
+      );
+    }
+    // Backfill contact_id if missing (covers automation-created records pre-fix)
+    const existingRecord = await RecordModel.findById(existing.recordId).select("contact_id").lean();
+    if (!existingRecord?.contact_id) {
+      await RecordModel.updateOne({ _id: existing.recordId }, { $set: { contact_id: existing.recordId } });
+      console.log("[flowEngine] backfilled contact_id for record:", existing.recordId.toString());
+    }
+    // Log flow trigger as activity on existing contact
+    await RecordModel.findOneAndUpdate(
+      { _id: existing.recordId },
+      { $push: { activities: { action: "Flow triggered", type: "whatsapp", title: `WhatsApp automation triggered: ${flow.name}`, description: `Message matched keyword trigger for automation flow`, timestamp: new Date() } } }
+    );
+  }
 
   await executeNode(session, flow, null);
 };
