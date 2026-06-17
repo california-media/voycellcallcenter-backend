@@ -10,6 +10,9 @@ const fs = require("fs");
 const FormData = require("form-data");
 const Lead = require("../models/leadModel");
 const ConsentRequest = require("../models/consentRequestModel");
+const WabaFlowSession = require("../models/WabaFlowSession");
+const WabaFlow = require("../models/WabaFlow");
+const MetaFlow = require("../models/MetaFlow");
 const { downloadMetaMedia } = require("../services/metaMedia");
 const { uploadWhatsAppMediaToS3, uploadWhatsAppMediaProfileToS3 } = require("../utils/uploadWhatsAppMedia");
 const { createCampaignSchedule, deleteCampaignSchedule } = require("../services/awsScheduler");
@@ -1259,7 +1262,7 @@ function parseWhatsAppMessage(msg) {
         content.buttonPayload = msg.button?.payload;
     }
 
-    // 🔹 INTERACTIVE (buttons / list)
+    // 🔹 INTERACTIVE (buttons / list / flow nfm_reply)
     if (messageType === "interactive") {
         content.interactiveType = msg.interactive?.type;
 
@@ -1271,6 +1274,16 @@ function parseWhatsAppMessage(msg) {
         if (msg.interactive?.list_reply) {
             content.interactiveId = msg.interactive.list_reply.id;
             content.interactiveTitle = msg.interactive.list_reply.title;
+        }
+
+        // WhatsApp Flow submission response
+        if (msg.interactive?.type === "nfm_reply") {
+            try {
+                content.flowResponseData = JSON.parse(msg.interactive.nfm_reply?.response_json || "{}");
+            } catch (_) {
+                content.flowResponseData = {};
+            }
+            content.flowToken = content.flowResponseData?.flow_token || null;
         }
     }
 
@@ -1828,6 +1841,23 @@ exports.webhookReceive = async (req, res) => {
                 } catch (mediaErr) {
                     console.error(`[webhook:media] failed to download/upload media for msg ${msg.id}:`, mediaErr?.response?.data || mediaErr.message);
                 }
+            }
+
+            // Attach flow name for nfm_reply so the chat UI can display it
+            if (messageType === "interactive" && content.interactiveType === "nfm_reply" && content.flowToken) {
+                try {
+                    const sessionId = content.flowToken.substring(0, 24);
+                    const session = await WabaFlowSession.findById(sessionId).select("flow currentNodeId").lean();
+                    if (session?.flow && session?.currentNodeId) {
+                        const wabaFlow = await WabaFlow.findById(session.flow).select("nodes").lean();
+                        const node = (wabaFlow?.nodes || []).find(n => n.id === session.currentNodeId);
+                        const metaFlowDbId = node?.data?.metaFlowDbId;
+                        if (metaFlowDbId) {
+                            const mf = await MetaFlow.findById(metaFlowDbId).select("name").lean();
+                            if (mf?.name) content.flowName = mf.name;
+                        }
+                    }
+                } catch (_) {}
             }
 
             // Always save to DB regardless of WebSocket connections

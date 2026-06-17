@@ -31,6 +31,8 @@ router.delete("/flows/:id",              checkForAuthentication(), fl.remove);
 router.patch ("/flows/:id/toggle",       checkForAuthentication(), fl.toggle);
 router.get   ("/flows/:id/submissions",  checkForAuthentication(), fl.submissions);
 router.post  ("/flows/:id/trigger",      checkForAuthentication(), fl.manualTrigger);
+router.get   ("/flows/:id/csat",         checkForAuthentication(), fl.csatList);
+router.get   ("/csat",                   checkForAuthentication(), fl.csatAll);
 
 // ── Media Upload ───────────────────────────────────────
 router.post  ("/upload-media", checkForAuthentication(), upload.single("file"), fl.uploadMedia);

@@ -236,6 +236,8 @@ const leadSchema = new Schema(
       ref: "User",
       default: [],
     },
+
+    customVariables: { type: Map, of: String, default: {} },
   },
   { timestamps: true }
 );

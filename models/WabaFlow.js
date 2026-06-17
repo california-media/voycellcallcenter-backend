@@ -8,9 +8,11 @@ const nodeSchema = new mongoose.Schema({
     enum: [
       "trigger",
       "text", "media", "interactiveButtons", "interactiveList",
-      "delay", "captureInput",
+      "delay", "captureInput", "questionnaire", "waFlow",
       "addToGroup", "removeFromGroup", "updateContact",
       "sendEmail", "webhook",
+      "jump", "condition", "abSplit", "setVariable",
+      "csat", "locationRequest", "drip",
     ],
     required: true,
   },
@@ -47,8 +49,12 @@ const WabaFlowSchema = new mongoose.Schema({
   description:   { type: String },
   nodes:         { type: [nodeSchema], default: [] },
   edges:         { type: [edgeSchema], default: [] },
-  isActive:      { type: Boolean, default: false },
-  cancelKeyword: { type: String, default: "" },
+  isActive:       { type: Boolean, default: false },
+  cancelKeyword:  { type: String, default: "" },
+  cancelReply:    { type: String, default: "" },
+  timeoutHours:   { type: Number, default: 24 },
+  timeoutMinutes: { type: Number, default: 0 },
+  timeoutReply:   { type: String, default: "" },
 }, { timestamps: true });
 
 module.exports = mongoose.model("WabaFlow", WabaFlowSchema);

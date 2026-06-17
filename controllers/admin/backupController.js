@@ -34,8 +34,15 @@ const toEJSON = (docs) => EJSON.stringify(docs, { relaxed: false });
 
 // GET /superAdmin/backup/download — full ZIP backup (all collections)
 const downloadBackup = async (req, res) => {
+  const backupConn = await mongoose.createConnection(process.env.MONGO_URL, {
+    socketTimeoutMS: 0,
+    serverSelectionTimeoutMS: 10000,
+    connectTimeoutMS: 10000,
+    maxPoolSize: 1,
+  }).asPromise();
+
   try {
-    const db = mongoose.connection.db;
+    const db = backupConn.db;
     const dateStr = new Date().toISOString().slice(0, 10);
     const filename = `voycell-backup-${dateStr}.zip`;
 
@@ -53,9 +60,11 @@ const downloadBackup = async (req, res) => {
       .map((c) => c.name)
       .filter((name) => !EXCLUDE_COLLECTIONS.includes(name.toLowerCase()));
 
-    // Each file is Extended JSON array — compatible with Compass, Atlas, and mongoimport
     for (const name of collectionNames) {
-      const docs = await db.collection(name).find({}).toArray();
+      const docs = [];
+      for await (const doc of db.collection(name).find({})) {
+        docs.push(doc);
+      }
       archive.append(toEJSON(docs), { name: `${name}.json` });
     }
 
@@ -68,6 +77,8 @@ const downloadBackup = async (req, res) => {
     if (!res.headersSent) {
       res.status(500).json({ success: false, message: "Backup failed: " + err.message });
     }
+  } finally {
+    await backupConn.close();
   }
 };
 
@@ -241,15 +252,21 @@ const downloadMongodump = async (req, res) => {
 };
 
 // ── S3 backup endpoints ───────────────────────────────────────────────────────
-const { runBackup, listBackups } = require("../../utils/backupScheduler");
+const { listBackups } = require("../../utils/backupScheduler");
+const { LambdaClient, InvokeCommand } = require("@aws-sdk/client-lambda");
 
-// POST /superAdmin/backup/s3 — trigger manual S3 backup
+// POST /superAdmin/backup/s3 — trigger manual S3 backup (async self-invoke)
 const triggerS3Backup = async (req, res) => {
   try {
-    const result = await runBackup();
-    res.json(result);
+    const lambdaClient = new LambdaClient({ region: process.env.AWS_REGION || "eu-north-1" });
+    await lambdaClient.send(new InvokeCommand({
+      FunctionName: process.env.AWS_LAMBDA_FUNCTION_NAME,
+      InvocationType: "Event",
+      Payload: JSON.stringify({ type: "DB_BACKUP" }),
+    }));
+    res.json({ success: true, message: "Backup started in background. Check S3 in a few minutes." });
   } catch (err) {
-    console.error("Manual S3 backup error:", err);
+    console.error("Failed to trigger backup:", err);
     res.status(500).json({ success: false, message: err.message });
   }
 };

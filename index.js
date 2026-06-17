@@ -205,6 +205,7 @@ app.use("/faq", checkForAuthentication(), faqRoutes);
 
 app.use("/api/whatsapp", whatsappRoutes);
 app.use("/api/waba/automation", require("./routes/wabaAutomation.routes"));
+app.use("/api/meta-flows", require("./routes/metaFlows.routes"));
 
 app.use(
   "/help-support",
@@ -635,7 +636,17 @@ module.exports.handler = async (event, context) => {
     }
 
     /* ================================
-       5️⃣ NORMAL API REQUEST
+       5️⃣ WABA DRIP EXECUTE
+    ================================= */
+    if (event?.type === "WABA_DRIP_EXECUTE") {
+      const { executeDripNode } = require("./services/wabaFlowEngine");
+      await executeDripNode(event.sessionId, event.nodeId);
+      console.log(`[EventBridge] WABA_DRIP_EXECUTE completed session=${event.sessionId} node=${event.nodeId}`);
+      return { statusCode: 200, body: JSON.stringify({ success: true }) };
+    }
+
+    /* ================================
+       6️⃣ NORMAL API REQUEST
     ================================= */
 
     return serverlessHandler(event, context);

@@ -4,7 +4,8 @@ const Lead = require("../models/leadModel");
 
 exports.captureField = async (req, res) => {
   try {
-    const { contact_id, category, field, value, fileName, fileSize, mimeType } = req.body;
+    const { contact_id, category, field, value, fileName, fileSize, mimeType,
+            minLength, maxLength, validationPattern, validationError } = req.body;
 
     if (!contact_id || !category || !field) {
       return res.status(400).json({ status: "error", message: "contact_id, category and field are required." });
@@ -89,13 +90,29 @@ exports.captureField = async (req, res) => {
     }
 
     // ── simple scalar fields ──
-    const ALLOWED_FIELDS = ["firstname", "lastname", "company", "designation", "website", "linkedin", "instagram", "telegram", "twitter", "facebook"];
+    const ALLOWED_FIELDS = ["firstname", "lastname", "company", "designation", "website", "linkedin", "instagram", "telegram", "twitter", "facebook", "country"];
     if (!ALLOWED_FIELDS.includes(field)) {
       return res.status(400).json({ status: "error", message: `Field "${field}" is not supported.` });
     }
     const trimmed = (value || "").trim();
     if (!trimmed) {
       return res.status(400).json({ status: "error", message: `Value for ${field} cannot be empty.` });
+    }
+    if (minLength && trimmed.length < Number(minLength)) {
+      return res.status(400).json({ status: "error", message: validationError || `Minimum ${minLength} characters required.` });
+    }
+    if (maxLength && trimmed.length > Number(maxLength)) {
+      return res.status(400).json({ status: "error", message: validationError || `Maximum ${maxLength} characters allowed.` });
+    }
+    if (validationPattern) {
+      try {
+        const regex = new RegExp(validationPattern);
+        if (!regex.test(trimmed)) {
+          return res.status(400).json({ status: "error", message: validationError || "Input does not match the required format." });
+        }
+      } catch (e) {
+        console.warn("[captureField] invalid validationPattern:", validationPattern);
+      }
     }
     await Model.updateOne({ _id: contact_id }, { $set: { [field]: trimmed } });
     return res.json({ status: "success", message: `${field} saved.` });

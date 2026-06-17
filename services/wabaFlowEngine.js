@@ -8,6 +8,8 @@ const mongoose = require("mongoose");
 const User = require("../models/userModel");
 const WabaFlow = require("../models/WabaFlow");
 const WabaFlowSession = require("../models/WabaFlowSession");
+const MetaFlow = require("../models/MetaFlow");
+const { buildFlowMessagePayload } = require("./metaFlowsApi");
 const WabaFlowSubmission = require("../models/WabaFlowSubmission");
 const WabaBasicReply = require("../models/WabaBasicReply");
 const WhatsAppMessage = require("../models/whatsappMessage");
@@ -231,10 +233,61 @@ const executeActionNode = async (node, session, flow) => {
 
   if (node.type === "webhook") {
     const { url, method = "POST", headers = {}, body = {} } = d;
-    if (url) {
-      await axios({ method, url, headers, data: body }).catch(() => {});
+    if (!url) return;
+
+    // Auto-inject contact context so receiving server knows who triggered this
+    const rec = await resolveContactModel(session.contactPhone, session.companyAdmin).catch(() => null);
+    let contactDoc = null;
+    if (rec) {
+      const RecordModel = rec.type === "contact" ? Contact : Lead;
+      contactDoc = await RecordModel.findById(rec.recordId).lean().catch(() => null);
     }
-    return;
+    const contactContext = {
+      phone:       session.contactPhone,
+      firstname:   contactDoc?.firstname  || "",
+      lastname:    contactDoc?.lastname   || "",
+      email:       contactDoc?.emailAddresses?.[0] || "",
+      company:     contactDoc?.company    || "",
+      sessionId:   String(session._id),
+      flowId:      String(session.flow),
+    };
+
+    const isGet = method.toUpperCase() === "GET";
+    let branchKey = null;
+    try {
+      const response = await axios({
+        method,
+        url,
+        headers: { "Content-Type": "application/json", ...headers },
+        ...(isGet
+          ? { params: { ...body, ...contactContext } }
+          : { data:   { ...body, contact: contactContext } }),
+        timeout: 10000,
+      });
+      if (d.branchOnResponse) {
+        if (d.branchMode === "jsonField") {
+          const fieldValue = getNestedValue(response.data, d.branchFieldPath);
+          const fieldStr  = String(fieldValue ?? "").toLowerCase();
+          const targetStr = String(d.branchValue ?? "").toLowerCase();
+          let passed = false;
+          switch (d.branchOperator || "eq") {
+            case "eq":       passed = fieldStr === targetStr; break;
+            case "ne":       passed = fieldStr !== targetStr; break;
+            case "contains": passed = fieldStr.includes(targetStr); break;
+            case "empty":    passed = !fieldStr; break;
+            case "notEmpty": passed = !!fieldStr; break;
+            default:         passed = false;
+          }
+          branchKey = passed ? "success" : "failure";
+        } else {
+          branchKey = response.status >= 200 && response.status < 300 ? "success" : "failure";
+        }
+      }
+    } catch (err) {
+      console.error(`[webhook] node failed — ${method} ${url} —`, err.response?.status, err.message);
+      if (d.branchOnResponse) branchKey = "failure";
+    }
+    return { branchKey };
   }
 };
 
@@ -263,6 +316,90 @@ const resolveContactModel = async (phone, companyAdmin) => {
 };
 
 /* ─────────────────────────────────────────────
+   VARIABLE RESOLUTION HELPERS
+───────────────────────────────────────────── */
+const resolveVariables = (text, variables) => {
+  if (!text || typeof text !== "string") return text;
+  return text.replace(/\{\{(\w+)\}\}/g, (_, key) => {
+    if (variables && variables[key] !== undefined) return String(variables[key]);
+    return `{{${key}}}`;
+  });
+};
+
+const resolveNodeData = (data, variables) => {
+  if (!data || typeof data !== "object") return data;
+  const result = {};
+  for (const [key, val] of Object.entries(data)) {
+    if (typeof val === "string")  result[key] = resolveVariables(val, variables);
+    else if (Array.isArray(val))  result[key] = val.map((item) => resolveNodeData(item, variables));
+    else if (val && typeof val === "object") result[key] = resolveNodeData(val, variables);
+    else result[key] = val;
+  }
+  return result;
+};
+
+const buildVariablesMap = async (session) => {
+  const variables = {};
+  variables.phone = session.contactPhone;
+  const rec = await resolveContactModel(session.contactPhone, session.companyAdmin).catch(() => null);
+  if (rec) {
+    const contact = await rec.model.findById(rec.recordId).lean().catch(() => null);
+    if (contact) {
+      variables.firstname   = contact.firstname   || "";
+      variables.lastname    = contact.lastname    || "";
+      variables.email       = contact.emailAddresses?.[0] || "";
+      variables.company     = contact.company     || "";
+      variables.designation = contact.designation || "";
+      variables.website     = contact.website     || "";
+      variables.linkedin    = contact.linkedin    || "";
+      variables.instagram   = contact.instagram   || "";
+      variables.notes       = contact.notes       || "";
+      variables.status      = contact.status      || "";
+      const cvRaw = contact.customVariables;
+      if (cvRaw) {
+        const entries = cvRaw instanceof Map ? cvRaw.entries() : Object.entries(cvRaw);
+        for (const [k, v] of entries) variables[k] = v;
+      }
+    }
+  }
+  if (session.variables) {
+    const entries = session.variables instanceof Map ? session.variables.entries() : Object.entries(session.variables);
+    for (const [k, v] of entries) variables[k] = v;
+  }
+  for (const ans of session.answers || []) {
+    if (ans.question) variables[ans.question] = String(ans.answer || "");
+    if (ans.nodeId)   variables[`ans_${ans.nodeId}`] = String(ans.answer || "");
+  }
+  return variables;
+};
+
+const evaluateCondition = (cond, variables) => {
+  const fieldKey = cond.field === "_custom" ? (cond.customField || "") : (cond.field || "");
+  const val    = String(variables[fieldKey] ?? "").toLowerCase();
+  const target = String(cond.value ?? "").toLowerCase();
+  switch (cond.operator) {
+    case "eq":          return val === target;
+    case "ne":          return val !== target;
+    case "contains":    return val.includes(target);
+    case "notContains": return !val.includes(target);
+    case "startsWith":  return val.startsWith(target);
+    case "endsWith":    return val.endsWith(target);
+    case "gt":          return parseFloat(val) > parseFloat(target);
+    case "lt":          return parseFloat(val) < parseFloat(target);
+    case "gte":         return parseFloat(val) >= parseFloat(target);
+    case "lte":         return parseFloat(val) <= parseFloat(target);
+    case "empty":       return !val;
+    case "notEmpty":    return !!val;
+    default:            return false;
+  }
+};
+
+const getNestedValue = (obj, path) => {
+  if (!obj || !path) return undefined;
+  return path.split(".").reduce((acc, key) => (acc != null ? acc[key] : undefined), obj);
+};
+
+/* ─────────────────────────────────────────────
    EXECUTE A NODE AND ADVANCE SESSION
 ───────────────────────────────────────────── */
 const executeNode = async (session, flow, userInput) => {
@@ -277,14 +414,28 @@ const executeNode = async (session, flow, userInput) => {
 
   // Send message for message-type nodes
   if (["text", "media", "interactiveButtons", "interactiveList"].includes(node.type)) {
-    const payload = buildPayload(node);
+    const variables = await buildVariablesMap(session);
+    // Use toObject() so Mongoose getter-based schema paths (like `type`) survive the spread.
+    // Spreading a raw Mongoose subdocument loses prototype getters → resolvedNode.type becomes
+    // undefined → buildPayload hits default: return null.
+    const plainNode = node.toObject ? node.toObject() : { id: node.id, type: node.type, data: node.data, position: node.position };
+    const resolvedNode = { ...plainNode, data: resolveNodeData(plainNode.data, variables) };
+    const payload = buildPayload(resolvedNode);
     let metaMessageId = null;
-    if (payload && phoneNumberId && accessToken) {
-      const metaResult = await sendWabaMessage(phoneNumberId, accessToken, session.contactPhone, payload).catch(() => null);
+    if (!payload) {
+      console.warn(`[flowEngine] buildPayload returned null for nodeType=${node.type} nodeId=${node.id}`);
+    } else if (!phoneNumberId || !accessToken) {
+      console.warn(`[flowEngine] SKIP send — missing WABA credentials phoneNumberId=${!!phoneNumberId} accessToken=${!!accessToken} nodeType=${node.type} companyAdmin=${session.companyAdmin}`);
+    } else {
+      const metaResult = await sendWabaMessage(phoneNumberId, accessToken, session.contactPhone, payload).catch((e) => {
+        console.error(`[flowEngine] sendWabaMessage FAILED nodeType=${node.type} nodeId=${node.id} phone=${session.contactPhone} error=${e?.response?.data ? JSON.stringify(e.response.data) : e.message}`);
+        return null;
+      });
       metaMessageId = metaResult?.messages?.[0]?.id || null;
+      if (metaMessageId) console.log(`[flowEngine] sendWabaMessage OK nodeType=${node.type} msgId=${metaMessageId}`);
     }
 
-    const d = node.data || {};
+    const d = resolvedNode.data || {};
     const storedMessageType =
       node.type === "text"   ? "text" :
       node.type === "media"  ? (d.mediaType || "image") :
@@ -372,10 +523,278 @@ const executeNode = async (session, flow, userInput) => {
     return;
   }
 
-  // Action nodes
-  if (["delay", "addToGroup", "removeFromGroup", "updateContact", "sendEmail", "webhook"].includes(node.type)) {
-    await executeActionNode(node, session, flow);
+  // questionnaire: send first question and wait
+  if (node.type === "questionnaire") {
+    const questions = node.data?.questions || [];
+    console.log(`[questionnaire] executeNode — ${questions.length} questions`);
+    if (!questions.length) {
+      await advanceSession(session, flow, node, null);
+      return;
+    }
+    const companyAdmin = await User.findById(session.companyAdmin);
+    const { phoneNumberId, accessToken } = companyAdmin?.whatsappWaba || {};
+    session.questionnaireState = { nodeId: node.id, questionIndex: 0, retryCount: 0 };
+    session.markModified("questionnaireState");
+    session.lastActivityAt = new Date();
+    await session.save();
+    if (phoneNumberId && accessToken) {
+      await sendWabaMessage(phoneNumberId, accessToken, session.contactPhone, {
+        type: "text", text: { body: questions[0].text },
+      }).catch(e => console.error("[questionnaire] failed to send first question:", e.message));
+    }
+    return;
+  }
+
+  // waFlow: send a Meta WhatsApp Flow interactive message, then wait for nfm_reply
+  if (node.type === "waFlow") {
+    const { metaFlowId, isDraft } = node.data || {};
+    if (!metaFlowId) {
+      console.warn("[waFlow] no metaFlowId configured on node — skipping to next");
+      await advanceSession(session, flow, node, null);
+      return;
+    }
+    const companyAdmin = await User.findById(session.companyAdmin);
+    const { phoneNumberId, accessToken } = companyAdmin?.whatsappWaba || {};
+    if (phoneNumberId && accessToken) {
+      const flowToken = `${session._id}_${node.id}`;
+      const liveFlow = node.data.metaFlowDbId
+        ? await MetaFlow.findById(node.data.metaFlowDbId).select("metaStatus screens fieldMappings").lean()
+        : null;
+      let nodeData = liveFlow
+        ? { ...node.data, isDraft: liveFlow.metaStatus !== "PUBLISHED" }
+        : node.data;
+
+      // Pre-fill contact data into flow fields if enabled
+      if (node.data.prefillEnabled && liveFlow?.fieldMappings?.length > 0) {
+        try {
+          const rec = await resolveContactModel(session.contactPhone, session.companyAdmin);
+          if (rec) {
+            const RecordModel = rec.type === "contact" ? Contact : Lead;
+            const contact = await RecordModel.findById(rec.recordId).lean();
+            if (contact) {
+              const CONTACT_VALUES = {
+                firstname:   contact.firstname || "",
+                lastname:    contact.lastname || "",
+                email:       contact.emailAddresses?.[0] || "",
+                phone:       session.contactPhone || "",
+                company:     contact.company || "",
+                designation: contact.designation || "",
+                website:     contact.website || "",
+                linkedin:    contact.linkedin || "",
+                instagram:   contact.instagram || "",
+                notes:       contact.notes || "",
+              };
+              const prefillData = {};
+              for (const mapping of liveFlow.fieldMappings) {
+                const val = CONTACT_VALUES[mapping.contactField];
+                if (val) prefillData[mapping.componentName] = val;
+              }
+              if (Object.keys(prefillData).length > 0) {
+                nodeData = {
+                  ...nodeData,
+                  prefillData,
+                  initialScreen: liveFlow.screens?.[0]?.id || nodeData.initialScreen,
+                };
+              }
+            }
+          }
+        } catch (prefillErr) {
+          console.warn("[waFlow] prefill lookup failed:", prefillErr.message);
+        }
+      }
+
+      const payload = buildFlowMessagePayload(nodeData, flowToken);
+      await sendWabaMessage(phoneNumberId, accessToken, session.contactPhone, payload)
+        .catch((e) => console.error("[waFlow] send failed:", e.response?.data || e.message));
+    }
+    session.lastActivityAt = new Date();
+    await session.save();
+    return; // wait for nfm_reply
+  }
+
+  // ── CSAT node — send 1-5 star list, wait for reply ──────────────────────────
+  if (node.type === "csat") {
+    console.log(`[csat] executeNode — sending list to ${session.contactPhone} phoneNumberId=${phoneNumberId || "MISSING"}`);
+    const d = node.data || {};
+    const variables = await buildVariablesMap(session);
+    const questionText = resolveVariables(d.question || "How would you rate your experience?", variables);
+    const csatPayload = {
+      type: "interactive",
+      interactive: {
+        type: "list",
+        body: { text: questionText },
+        action: {
+          button: "Rate Now",
+          sections: [{ title: "Select your rating", rows: [
+            { id: "csat_5", title: "⭐⭐⭐⭐⭐ Excellent (5)" },
+            { id: "csat_4", title: "⭐⭐⭐⭐ Good (4)" },
+            { id: "csat_3", title: "⭐⭐⭐ Average (3)" },
+            { id: "csat_2", title: "⭐⭐ Below average (2)" },
+            { id: "csat_1", title: "⭐ Poor (1)" },
+          ] }],
+        },
+      },
+    };
+    if (phoneNumberId && accessToken) {
+      await sendWabaMessage(phoneNumberId, accessToken, session.contactPhone, csatPayload)
+        .catch(e => console.error("[csat] send failed:", e.message));
+      await WhatsAppMessage.create({
+        userId: session.companyAdmin, to: session.contactPhone, from: phoneNumberId, phoneNumberId,
+        direction: "outgoing", messageType: "interactive", conversationId: session.contactPhone,
+        messageTimestamp: new Date(), status: "sent", content: { text: questionText, interactive: { type: "list" } },
+      }).catch(() => {});
+      await pushWsMessageToUser(session.companyAdmin.toString(), {
+        type: "whatsapp_message",
+        message: { from: session.contactPhone, id: `csat_${Date.now()}`, type: "interactive",
+          direction: "outgoing", text: questionText, senderName: "Automation",
+          timestamp: String(Math.floor(Date.now() / 1000)) },
+      }).catch(() => {});
+    }
+    session.lastActivityAt = new Date();
+    await session.save();
+    return;
+  }
+
+  // ── locationRequest node — send location request button, wait for reply ──────
+  if (node.type === "locationRequest") {
+    const d = node.data || {};
+    const variables = await buildVariablesMap(session);
+    const bodyText = resolveVariables(d.body || "Please share your location.", variables);
+    const locPayload = {
+      type: "interactive",
+      interactive: {
+        type: "location_request_message",
+        body: { text: bodyText },
+        action: { name: "send_location" },
+      },
+    };
+    if (phoneNumberId && accessToken) {
+      await sendWabaMessage(phoneNumberId, accessToken, session.contactPhone, locPayload)
+        .catch(e => console.error("[locationRequest] send failed:", e.message));
+      await WhatsAppMessage.create({
+        userId: session.companyAdmin, to: session.contactPhone, from: phoneNumberId, phoneNumberId,
+        direction: "outgoing", messageType: "interactive", conversationId: session.contactPhone,
+        messageTimestamp: new Date(), status: "sent", content: { text: bodyText },
+      }).catch(() => {});
+    }
+    session.lastActivityAt = new Date();
+    await session.save();
+    return;
+  }
+
+  // ── setVariable node — save var to session + contact ─────────────────────────
+  if (node.type === "setVariable") {
+    const d = node.data || {};
+    const varName = d.varName?.trim();
+    if (varName) {
+      let value = "";
+      if (!d.valueSource || d.valueSource === "static") {
+        value = d.value || "";
+      } else if (d.valueSource === "contact") {
+        const rec = await resolveContactModel(session.contactPhone, session.companyAdmin).catch(() => null);
+        if (rec) {
+          const contact = await rec.model.findById(rec.recordId).lean().catch(() => null);
+          value = contact?.[d.contactField] || "";
+        }
+      } else if (d.valueSource === "answer") {
+        const ans = session.answers.find(a => a.nodeId === d.answerNodeId);
+        value = String(ans?.answer || "");
+      }
+      if (!session.variables) session.variables = new Map();
+      session.variables.set(varName, String(value));
+      session.markModified("variables");
+      const rec = await resolveContactModel(session.contactPhone, session.companyAdmin).catch(() => null);
+      if (rec) {
+        await rec.model.findByIdAndUpdate(rec.recordId, { $set: { [`customVariables.${varName}`]: String(value) } }).catch(() => {});
+      }
+    }
+    await session.save();
     await advanceSession(session, flow, node, null);
+    return;
+  }
+
+  // ── jump node — jump to target with loop protection ───────────────────────────
+  if (node.type === "jump") {
+    const targetNodeId = node.data?.targetNodeId;
+    if (!targetNodeId) { await advanceSession(session, flow, node, null); return; }
+    const jumpCount = (session.jumpCount || 0) + 1;
+    if (jumpCount > 10) {
+      console.error(`[jump] max iterations exceeded — ending session phone=${session.contactPhone}`);
+      await endSession(session, flow, "error");
+      return;
+    }
+    const targetNode = flow.nodes.find(n => n.id === targetNodeId);
+    if (!targetNode) { await advanceSession(session, flow, node, null); return; }
+    session.currentNodeId = targetNodeId;
+    session.jumpCount = jumpCount;
+    session.lastActivityAt = new Date();
+    await session.save();
+    await executeNode(session, flow, null);
+    return;
+  }
+
+  // ── condition node — evaluate branches, route by matched key ─────────────────
+  if (node.type === "condition") {
+    const branches = node.data?.branches || [];
+    const variables = await buildVariablesMap(session);
+    let matchedBranchKey = null;
+    for (const branch of branches) {
+      const logic = branch.logic || "ALL";
+      const conditions = branch.conditions || [];
+      if (!conditions.length) continue;
+      const results = conditions.map(cond => evaluateCondition(cond, variables));
+      const passes = logic === "ALL" ? results.every(Boolean) : results.some(Boolean);
+      if (passes) { matchedBranchKey = branch.key; break; }
+    }
+    await advanceSession(session, flow, node, matchedBranchKey || "default");
+    return;
+  }
+
+  // ── abSplit node — random traffic split ───────────────────────────────────────
+  if (node.type === "abSplit") {
+    const percentA = node.data?.percentA ?? 50;
+    const roll = Math.random() * 100;
+    const branchKey = roll < percentA ? "path_a" : "path_b";
+    console.log(`[abSplit] roll=${roll.toFixed(1)} percentA=${percentA} → ${branchKey}`);
+    await advanceSession(session, flow, node, branchKey);
+    return;
+  }
+
+  // ── drip node — schedule delayed message via EventBridge ─────────────────────
+  if (node.type === "drip") {
+    const d = node.data || {};
+    const delayMs = (((d.days || 0) * 24 * 60) + ((d.hours || 0) * 60) + (d.minutes || 0)) * 60 * 1000;
+    if (delayMs <= 0) {
+      const variables = await buildVariablesMap(session);
+      const message = resolveVariables(d.message || "", variables);
+      if (message && phoneNumberId && accessToken) {
+        await sendWabaMessage(phoneNumberId, accessToken, session.contactPhone, { type: "text", text: { body: message } }).catch(() => {});
+      }
+      await advanceSession(session, flow, node, null);
+      return;
+    }
+    const fireAt = new Date(Date.now() + delayMs);
+    const scheduleTime = fireAt.toISOString().slice(0, 19);
+    const scheduleName = `drip-${session._id}-${node.id}`.slice(0, 64);
+    try {
+      const { createDripSchedule } = require("./awsScheduler");
+      await createDripSchedule({ scheduleName, scheduleTime, sessionId: String(session._id), nodeId: node.id });
+      session.dripScheduleNames = [...(session.dripScheduleNames || []), scheduleName];
+      session.dripScheduledAt = fireAt;
+      session.lastActivityAt = fireAt;
+      await session.save();
+      console.log(`[drip] scheduled ${scheduleName} for ${scheduleTime}`);
+    } catch (err) {
+      console.error("[drip] schedule failed:", err.message, "— advancing immediately");
+      await advanceSession(session, flow, node, null);
+    }
+    return;
+  }
+
+  // Action nodes (webhook can now return branchKey for response-branching)
+  if (["delay", "addToGroup", "removeFromGroup", "updateContact", "sendEmail", "webhook"].includes(node.type)) {
+    const result = await executeActionNode(node, session, flow);
+    await advanceSession(session, flow, node, result?.branchKey || null);
     return;
   }
 };
@@ -421,7 +840,7 @@ const advanceSession = async (session, flow, currentNode, userInput) => {
 ───────────────────────────────────────────── */
 const INTERNAL_API_BASE = process.env.INTERNAL_API_BASE || "https://nf6fp9tcn6.execute-api.eu-north-1.amazonaws.com";
 
-const saveCapturedField = async (session, field, value, meta = {}) => {
+const saveCapturedField = async (session, field, value, meta = {}, validation = {}) => {
   console.log(`[captureInput] saveCapturedField called — field="${field}" value="${value}" phone=${session.contactPhone}`);
 
   if (!field) {
@@ -451,6 +870,10 @@ const saveCapturedField = async (session, field, value, meta = {}) => {
         fileName: meta.fileName,
         fileSize: meta.fileSize,
         mimeType: meta.mimeType,
+        minLength: validation.minLength,
+        maxLength: validation.maxLength,
+        validationPattern: validation.validationPattern,
+        validationError: validation.validationError,
       },
       {
         headers: {
@@ -475,6 +898,38 @@ const saveCapturedField = async (session, field, value, meta = {}) => {
    Called from webhook handler
 ───────────────────────────────────────────── */
 const handleIncomingMessage = async (companyAdminId, fromPhone, messageType, messageContent, senderName = "") => {
+  // 0. On-demand timeout check — expire stale sessions for THIS user before processing.
+  //    Covers the gap between hourly cron fires. If a session timed out, end it + send reply
+  //    so the user gets the timeout message on their very next incoming message.
+  {
+    const staleSession = await WabaFlowSession.findOne({ companyAdmin: companyAdminId, contactPhone: fromPhone, status: "active" });
+    if (staleSession) {
+      const staleFlow = await WabaFlow.findById(staleSession.flow).lean();
+      if (staleFlow) {
+        const timeoutHours   = staleFlow.timeoutHours   ?? 24;
+        const timeoutMinutes = staleFlow.timeoutMinutes ?? 0;
+        const timeoutMs = ((timeoutHours * 60) + timeoutMinutes) * 60 * 1000;
+        if (timeoutMs > 0) {
+          const cutoff = new Date(Date.now() - timeoutMs);
+          if (staleSession.lastActivityAt < cutoff) {
+            console.log(`[flowEngine] on-demand timeout detected phone=${fromPhone} lastActivity=${staleSession.lastActivityAt}`);
+            if (staleFlow.timeoutReply?.trim()) {
+              const ca = await User.findById(companyAdminId).select("whatsappWaba").lean();
+              const { phoneNumberId, accessToken } = ca?.whatsappWaba || {};
+              if (phoneNumberId && accessToken) {
+                await sendWabaMessage(phoneNumberId, accessToken, fromPhone, {
+                  type: "text", text: { body: staleFlow.timeoutReply.trim() },
+                }).catch((e) => console.error("[flowEngine] on-demand timeout send failed:", e.message));
+              }
+            }
+            await endSession(staleSession, staleFlow, "timeout").catch(() => {});
+            // Don't return — fall through so this message can start a new session
+          }
+        }
+      }
+    }
+  }
+
   // 1. Check for active flow session
   const session = await WabaFlowSession.findOne({
     companyAdmin: companyAdminId,
@@ -489,20 +944,53 @@ const handleIncomingMessage = async (companyAdminId, fromPhone, messageType, mes
     // ── Cancel keyword check ──────────────────────────────────
     const rawText = (messageContent?.text?.body || messageContent?.text || messageContent?._msgText || "").trim().toLowerCase();
     const DEFAULT_CANCEL_KEYWORDS = ["cancel", "stop", "exit"];
-    const flowCancelKeyword = flow.cancelKeyword?.trim().toLowerCase();
-    const isCancelMessage = DEFAULT_CANCEL_KEYWORDS.includes(rawText) || (flowCancelKeyword && rawText === flowCancelKeyword);
+    const flowCancelKeywords = (flow.cancelKeyword || "").split(",").map(k => k.trim().toLowerCase()).filter(Boolean);
+    const isCancelMessage = DEFAULT_CANCEL_KEYWORDS.includes(rawText) || flowCancelKeywords.includes(rawText);
 
     if (isCancelMessage) {
       console.log(`[flowEngine] cancel keyword received="${rawText}" — ending session for ${fromPhone}`);
-      await endSession(session, flow, "cancelled");
+      await endSession(session, flow, "cancelled").catch((e) => console.error("[flowEngine] endSession failed:", e.message));
       try {
         const companyAdmin = await User.findById(companyAdminId).select("whatsappWaba").lean();
         const { phoneNumberId, accessToken } = companyAdmin?.whatsappWaba || {};
+        console.log(`[flowEngine:cancel] phoneNumberId=${phoneNumberId ? "SET" : "MISSING"} accessToken=${accessToken ? "SET" : "MISSING"}`);
         if (phoneNumberId && accessToken) {
-          await sendWabaMessage(phoneNumberId, accessToken, fromPhone, {
+          const cancelBody = flow.cancelReply?.trim() || "You have exited the flow. Type your message anytime to start again.";
+          console.log(`[flowEngine:cancel] sending cancelBody="${cancelBody}" to=${fromPhone}`);
+          const metaResult = await sendWabaMessage(phoneNumberId, accessToken, fromPhone, {
             type: "text",
-            text: { body: "You have exited the flow. Type your message anytime to start again." },
-          });
+            text: { body: cancelBody },
+          }).catch((e) => { console.error("[flowEngine:cancel] send failed:", e.response?.data || e.message); return null; });
+          console.log(`[flowEngine:cancel] metaResult msgId=${metaResult?.messages?.[0]?.id || "null"}`);
+
+          // Save to DB so it appears in CRM chat
+          await WhatsAppMessage.create({
+            userId:           companyAdminId,
+            to:               fromPhone,
+            from:             phoneNumberId,
+            phoneNumberId,
+            direction:        "outgoing",
+            messageType:      "text",
+            conversationId:   fromPhone,
+            messageTimestamp: new Date(),
+            metaMessageId:    metaResult?.messages?.[0]?.id || null,
+            status:           "sent",
+            content:          { text: cancelBody },
+          }).catch((e) => console.error("[flowEngine] cancel reply DB save failed:", e.message));
+
+          // Push real-time WebSocket so it appears instantly in chat
+          await pushWsMessageToUser(companyAdminId.toString(), {
+            type: "whatsapp_message",
+            message: {
+              from:       fromPhone,
+              id:         metaResult?.messages?.[0]?.id || `cancel_${Date.now()}`,
+              type:       "text",
+              direction:  "outgoing",
+              text:       cancelBody,
+              senderName: "Automation",
+              timestamp:  String(Math.floor(Date.now() / 1000)),
+            },
+          }).catch(() => {});
         }
       } catch (e) {
         console.error("[flowEngine] failed to send cancel confirmation:", e.message);
@@ -511,6 +999,72 @@ const handleIncomingMessage = async (companyAdminId, fromPhone, messageType, mes
     }
 
     const currentNode = flow.nodes.find((n) => n.id === session.currentNodeId);
+
+    // ── Drip guard: session waiting for EventBridge — ignore user messages ──
+    // (the drip node holds the session until the scheduled delay fires)
+    if (currentNode?.type === "drip" && session.dripScheduledAt) {
+      console.log(`[drip] message received while drip pending — ignoring until scheduled fire phone=${fromPhone}`);
+      session.lastActivityAt = new Date();
+      await session.save();
+      return;
+    }
+
+    // ── WhatsApp Flow nfm_reply ───────────────────────────────────
+    // Triggered when user submits a Meta WhatsApp Flow (native form)
+    if (messageType === "interactive" && messageContent?.interactiveType === "nfm_reply") {
+      console.log(`[waFlow] nfm_reply received phone=${fromPhone} token=${messageContent.flowToken}`);
+      if (currentNode?.type === "waFlow") {
+        const flowData = messageContent.flowResponseData || {};
+        // Save each mapped field to the contact
+        const metaFlowDbId = currentNode.data?.metaFlowDbId;
+        let fieldMappings = currentNode.data?.fieldMappings || [];
+        // Fallback: load from DB if not stored on node
+        if (!fieldMappings.length && metaFlowDbId) {
+          const mf = await MetaFlow.findById(metaFlowDbId).lean();
+          fieldMappings = mf?.fieldMappings || [];
+        }
+        for (const mapping of fieldMappings) {
+          const rawVal = flowData[mapping.componentName];
+          if (rawVal === undefined || rawVal === null || rawVal === "") continue;
+          const value = Array.isArray(rawVal) ? rawVal.join(", ") : String(rawVal);
+          const saveResult = await saveCapturedField(session, mapping.contactField, value);
+          if (!saveResult.ok) {
+            console.warn(`[waFlow] field save failed — field=${mapping.contactField} err=${saveResult.message}`);
+          }
+        }
+      }
+      await advanceSession(session, flow, currentNode, null);
+      return;
+    }
+
+    // ── waFlow guard: user sends text while waiting for Flow submission ──
+    if (currentNode?.type === "waFlow" && messageType === "text") {
+      console.log(`[waFlow] text received while waiting for flow response — resending flow to ${fromPhone}`);
+      try {
+        const companyAdmin = await User.findById(companyAdminId).select("whatsappWaba").lean();
+        const { phoneNumberId, accessToken } = companyAdmin?.whatsappWaba || {};
+        if (phoneNumberId && accessToken && currentNode.data?.metaFlowId) {
+          const flowToken = `${session._id}_${currentNode.id}`;
+          const liveFlowResend = currentNode.data.metaFlowDbId
+            ? await MetaFlow.findById(currentNode.data.metaFlowDbId).select("metaStatus").lean()
+            : null;
+          const resendNodeData = liveFlowResend
+            ? { ...currentNode.data, isDraft: liveFlowResend.metaStatus !== "PUBLISHED" }
+            : currentNode.data;
+          const payload = buildFlowMessagePayload(resendNodeData, flowToken);
+          await sendWabaMessage(phoneNumberId, accessToken, fromPhone, payload).catch(() => {});
+          await sendWabaMessage(phoneNumberId, accessToken, fromPhone, {
+            type: "text",
+            text: { body: "Please complete the form above to continue." },
+          }).catch(() => {});
+        }
+      } catch (e) {
+        console.error("[waFlow] resend error:", e.message);
+      }
+      session.lastActivityAt = new Date();
+      await session.save();
+      return;
+    }
 
     // Extract user's answer
     let userAnswer = null;
@@ -601,7 +1155,12 @@ const handleIncomingMessage = async (companyAdminId, fromPhone, messageType, mes
           saveResult = { ok: false, message: rejectionOverride || "Please send an image, document, or video." };
         }
       } else if (userAnswer) {
-        saveResult = await saveCapturedField(session, captureField, userAnswer);
+        saveResult = await saveCapturedField(session, captureField, userAnswer, {}, {
+          minLength: currentNode.data?.minLength,
+          maxLength: currentNode.data?.maxLength,
+          validationPattern: currentNode.data?.validationPattern,
+          validationError: currentNode.data?.validationError,
+        });
       } else {
         console.warn("[captureInput] no userAnswer extracted — message type:", messageType);
         saveResult = { ok: false, message: rejectionOverride || "Could not read your reply. Please try again." };
@@ -632,6 +1191,196 @@ const handleIncomingMessage = async (companyAdminId, fromPhone, messageType, mes
       }
     }
 
+    // ── Questionnaire handling ────────────────────────────────────
+    if (currentNode?.type === "questionnaire") {
+      const questions = currentNode.data?.questions || [];
+      const state = session.questionnaireState;
+
+      const companyAdmin = await User.findById(companyAdminId).select("whatsappWaba").lean();
+      const { phoneNumberId, accessToken } = companyAdmin?.whatsappWaba || {};
+      const sendQ = async (text) => {
+        if (phoneNumberId && accessToken) {
+          await sendWabaMessage(phoneNumberId, accessToken, fromPhone, {
+            type: "text", text: { body: text },
+          }).catch(e => console.error("[questionnaire] send error:", e.message));
+        }
+      };
+
+      // State mismatch or missing — re-init
+      if (!state || state.nodeId !== currentNode.id || !questions.length) {
+        if (questions.length) {
+          session.questionnaireState = { nodeId: currentNode.id, questionIndex: 0, retryCount: 0 };
+          session.markModified("questionnaireState");
+          await session.save();
+          await sendQ(questions[0].text);
+        } else {
+          await advanceSession(session, flow, currentNode, null);
+        }
+        return;
+      }
+
+      const currentQ = questions[state.questionIndex];
+      if (!currentQ) {
+        // Index out of bounds — complete
+        session.questionnaireState = null;
+        session.markModified("questionnaireState");
+        await session.save();
+        await advanceSession(session, flow, currentNode, null);
+        return;
+      }
+
+      console.log(`[questionnaire] q=${state.questionIndex}/${questions.length - 1} field="${currentQ.field}" retry=${state.retryCount} answer="${userAnswer}"`);
+
+      let saveResult = { ok: true };
+      if (userAnswer) {
+        saveResult = await saveCapturedField(session, currentQ.field, userAnswer);
+      } else {
+        saveResult = { ok: false, message: "Please send a valid reply." };
+      }
+
+      if (!saveResult.ok) {
+        const retryCount = (state.retryCount || 0) + 1;
+
+        if (retryCount >= 3) {
+          // Skip this question after 3 failed attempts
+          console.log(`[questionnaire] max retries for q=${state.questionIndex} — skipping`);
+          const nextIndex = state.questionIndex + 1;
+          if (nextIndex >= questions.length) {
+            session.questionnaireState = null;
+            session.markModified("questionnaireState");
+            await session.save();
+            await advanceSession(session, flow, currentNode, null);
+            return;
+          }
+          session.questionnaireState = { nodeId: currentNode.id, questionIndex: nextIndex, retryCount: 0 };
+          session.markModified("questionnaireState");
+          session.lastActivityAt = new Date();
+          await session.save();
+          await sendQ(questions[nextIndex].text);
+          return;
+        }
+
+        // Retry — send rejection + re-ask same question
+        const errorMsg = currentQ.rejectionMessage?.trim() || saveResult.message || "Invalid input. Please try again.";
+        session.questionnaireState = { nodeId: currentNode.id, questionIndex: state.questionIndex, retryCount };
+        session.markModified("questionnaireState");
+        session.lastActivityAt = new Date();
+        await session.save();
+        await sendQ(errorMsg);
+        await sendQ(currentQ.text);
+        return;
+      }
+
+      // Success — move to next question or complete
+      const nextIndex = state.questionIndex + 1;
+      if (nextIndex >= questions.length) {
+        session.questionnaireState = null;
+        session.markModified("questionnaireState");
+        await session.save();
+        await advanceSession(session, flow, currentNode, null);
+        return;
+      }
+      session.questionnaireState = { nodeId: currentNode.id, questionIndex: nextIndex, retryCount: 0 };
+      session.markModified("questionnaireState");
+      session.lastActivityAt = new Date();
+      await session.save();
+      await sendQ(questions[nextIndex].text);
+      return;
+    }
+
+    // ── CSAT reply ─────────────────────────────────────────────────────────────
+    if (currentNode?.type === "csat") {
+      console.log(`[csat] reply handler — messageType=${messageType} interactiveId=${messageContent?.interactiveId || "none"} buttonId=${buttonId || "none"}`);
+
+      // Text guard: user sent text while waiting for list reply → resend the CSAT list
+      if (messageType !== "interactive") {
+        console.log(`[csat] text received while waiting for list reply — resending CSAT list to ${fromPhone}`);
+        try {
+          const cadmin = await User.findById(companyAdminId).select("whatsappWaba").lean();
+          const { phoneNumberId: pid, accessToken: at } = cadmin?.whatsappWaba || {};
+          if (pid && at) {
+            const d = currentNode.data || {};
+            const vars = await buildVariablesMap(session);
+            const qt = resolveVariables(d.question || "How would you rate your experience?", vars);
+            await sendWabaMessage(pid, at, fromPhone, {
+              type: "interactive",
+              interactive: {
+                type: "list",
+                body: { text: qt },
+                action: {
+                  button: "Rate Now",
+                  sections: [{ title: "Select your rating", rows: [
+                    { id: "csat_5", title: "⭐⭐⭐⭐⭐ Excellent (5)" },
+                    { id: "csat_4", title: "⭐⭐⭐⭐ Good (4)" },
+                    { id: "csat_3", title: "⭐⭐⭐ Average (3)" },
+                    { id: "csat_2", title: "⭐⭐ Below average (2)" },
+                    { id: "csat_1", title: "⭐ Poor (1)" },
+                  ]}],
+                },
+              },
+            }).catch(e => console.error("[csat] resend failed:", e.message));
+          }
+        } catch (e) {
+          console.error("[csat] resend error:", e.message);
+        }
+        session.lastActivityAt = new Date();
+        await session.save();
+        return;
+      }
+
+      const ratingId = messageContent?.interactiveId ||
+                       messageContent?.interactive?.list_reply?.id ||
+                       buttonId;
+      console.log(`[csat] ratingId=${ratingId}`);
+      if (ratingId?.startsWith("csat_")) {
+        const rating = parseInt(ratingId.slice(5));
+        if (rating >= 1 && rating <= 5) {
+          const CsatRating = require("../models/CsatRating");
+          await CsatRating.create({
+            companyAdmin: companyAdminId,
+            flowId: flow._id,
+            flowName: flow.name,
+            sessionId: session._id,
+            contactPhone: fromPhone,
+            rating,
+          }).catch(() => {});
+          console.log(`[csat] rating=${rating} saved for ${fromPhone}`);
+        }
+        await advanceSession(session, flow, currentNode, null);
+        return;
+      }
+      session.lastActivityAt = new Date();
+      await session.save();
+      return;
+    }
+
+    // ── Location reply ──────────────────────────────────────────────────────────
+    if (currentNode?.type === "locationRequest") {
+      if (messageType === "location") {
+        const { latitude, longitude } = messageContent?.location || {};
+        if (latitude && longitude) {
+          const rec = await resolveContactModel(fromPhone, companyAdminId).catch(() => null);
+          if (rec) {
+            const locationNote = `Location: ${latitude}, ${longitude}`;
+            await rec.model.findByIdAndUpdate(
+              rec.recordId,
+              [{ $set: { notes: { $concat: [
+                { $ifNull: ["$notes", ""] },
+                { $cond: [{ $gt: [{ $strLenCP: { $ifNull: ["$notes", ""] } }, 0] }, "\n", ""] },
+                locationNote,
+              ] } } }]
+            ).catch(() => {});
+            console.log(`[locationRequest] coordinates saved: ${latitude}, ${longitude} for ${fromPhone}`);
+          }
+        }
+        await advanceSession(session, flow, currentNode, null);
+        return;
+      }
+      session.lastActivityAt = new Date();
+      await session.save();
+      return;
+    }
+
     // Advance to next node based on button id (for branching) or just next
     await advanceSession(session, flow, currentNode, buttonId || userAnswer);
     return;
@@ -640,10 +1389,16 @@ const handleIncomingMessage = async (companyAdminId, fromPhone, messageType, mes
   // 2. No active session — check Basic Replies
   await handleBasicReply(companyAdminId, fromPhone, messageContent);
 
-  // 3. Check if any active flow has a keyword trigger matching this message
+  // 3. Check keyword flow trigger
   const msgText = messageContent?._msgText || messageContent?.text?.body || messageContent?.text || "";
+  let flowStarted = false;
   if (msgText) {
-    await checkFlowKeywordTrigger(companyAdminId, fromPhone, msgText, senderName);
+    flowStarted = await checkFlowKeywordTrigger(companyAdminId, fromPhone, msgText, senderName);
+  }
+
+  // 4. If no keyword flow started, check campaign reply trigger
+  if (!flowStarted) {
+    await checkCampaignReplyTrigger(companyAdminId, fromPhone, messageContent, senderName);
   }
 };
 
@@ -757,21 +1512,92 @@ const checkFlowKeywordTrigger = async (companyAdminId, fromPhone, msgText, sende
     const { triggerType, keyword, matchCriteria } = triggerNode.data || {};
     if (triggerType !== "keyword" || !keyword) continue;
 
-    const kw = keyword.trim().toLowerCase();
+    const keywords = keyword.split(",").map(k => k.trim().toLowerCase()).filter(Boolean);
     const msg = msgText.trim().toLowerCase();
-    const matches = matchCriteria === "exact" ? msg === kw : msg.includes(kw);
+    const matches = keywords.some(kw => matchCriteria === "exact" ? msg === kw : msg.includes(kw));
     if (!matches) continue;
 
-    // Start session
+    console.log(`[flowEngine:keyword] matched flow="${flow.name}" keyword="${keyword}" msg="${msgText}" phone=${fromPhone}`);
     await startFlowSession(flow, companyAdminId, fromPhone, senderName);
-    break;
+    return true;
   }
+  return false;
+};
+
+/* ─────────────────────────────────────────────
+   CAMPAIGN REPLY TRIGGER
+   Fires when a contact replies to (or messages after receiving) a campaign.
+   Two signals checked in order:
+     1. context.id matches a campaign messageRef.metaMessageId  (explicit reply-to)
+     2. contact's phone appears in a campaign messageRef within the last 7 days
+───────────────────────────────────────────── */
+const checkCampaignReplyTrigger = async (companyAdminId, fromPhone, messageContent, senderName = "") => {
+  const contextMsgId = messageContent?._raw?.context?.id || null;
+
+  const companyAdmin = await User.findById(companyAdminId).select("campaigns").lean();
+  if (!companyAdmin?.campaigns?.length) return false;
+
+  const cutoff7d = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
+  let isCampaignReply = false;
+
+  for (const campaign of companyAdmin.campaigns) {
+    if (!campaign.messageRefs?.length) continue;
+
+    // Signal 1: explicit WhatsApp reply-to a campaign message (most precise)
+    if (contextMsgId) {
+      const directReply = campaign.messageRefs.find((r) => r.metaMessageId === contextMsgId);
+      if (directReply) { isCampaignReply = true; break; }
+    }
+
+    // Signal 2: contact received this campaign within 7 days (ObjectId timestamp)
+    try {
+      const campaignTs = campaign.campaignId?.getTimestamp
+        ? campaign.campaignId.getTimestamp()
+        : (campaign.campaignId ? new Date(parseInt(campaign.campaignId.toString().slice(0, 8), 16) * 1000) : null);
+      if (campaignTs && campaignTs < cutoff7d) continue;
+    } catch (_) { /* campaignId not an ObjectId — skip time check */ }
+
+    const receivedCampaign = campaign.messageRefs.find((r) => r.chatNumber === fromPhone);
+    if (receivedCampaign) { isCampaignReply = true; break; }
+  }
+
+  if (!isCampaignReply) return false;
+  console.log(`[flowEngine:campaignReply] campaign reply detected from=${fromPhone} contextId=${contextMsgId || "none"}`);
+
+  // Find first active flow with campaignReply trigger
+  const flows = await WabaFlow.find({ companyAdmin: companyAdminId, isActive: true });
+  for (const flow of flows) {
+    const triggerNode = flow.nodes.find((n) => n.type === "trigger");
+    if (triggerNode?.data?.triggerType !== "campaignReply") continue;
+    console.log(`[flowEngine:campaignReply] starting flow "${flow.name}" for ${fromPhone}`);
+    await startFlowSession(flow, companyAdminId, fromPhone, senderName);
+    return true;
+  }
+
+  console.log("[flowEngine:campaignReply] campaign reply detected but no active campaignReply flow found");
+  return false;
 };
 
 /* ─────────────────────────────────────────────
    START A FLOW SESSION
 ───────────────────────────────────────────── */
 const startFlowSession = async (flow, companyAdminId, phone, senderName = "") => {
+  // Cancel any pending drip schedules before killing old sessions
+  const sessionsWithDrips = await WabaFlowSession.find({
+    companyAdmin: companyAdminId,
+    contactPhone: phone,
+    status: "active",
+    dripScheduleNames: { $exists: true, $ne: [] },
+  });
+  if (sessionsWithDrips.length) {
+    const { deleteDripSchedule } = require("./awsScheduler");
+    for (const oldSession of sessionsWithDrips) {
+      for (const scheduleName of oldSession.dripScheduleNames || []) {
+        await deleteDripSchedule(scheduleName).catch(() => {});
+      }
+    }
+  }
+
   // Kill existing active sessions
   await WabaFlowSession.updateMany(
     { companyAdmin: companyAdminId, contactPhone: phone, status: "active" },
@@ -781,6 +1607,7 @@ const startFlowSession = async (flow, companyAdminId, phone, senderName = "") =>
   const triggerNode = flow.nodes.find((n) => n.type === "trigger");
   const firstEdge = flow.edges.find((e) => e.source === triggerNode?.id);
   const firstNodeId = firstEdge?.target;
+  console.log(`[flowEngine:startSession] flow="${flow.name}" firstNodeId=${firstNodeId || "NONE"} phone=${phone}`);
   if (!firstNodeId) return;
 
   const session = await WabaFlowSession.create({
@@ -854,22 +1681,48 @@ const endSession = async (session, flow, status) => {
     answers: session.answers,
     status,
     completedAt: new Date(),
-  });
+  }).catch((e) => console.error("[endSession] WabaFlowSubmission.create failed:", e.message));
 };
 
 /* ─────────────────────────────────────────────
    TIMEOUT CRON — call from a scheduled job
 ───────────────────────────────────────────── */
 const timeoutStaleSessions = async () => {
-  const cutoff = new Date(Date.now() - 24 * 60 * 60 * 1000);
-  const staleSessions = await WabaFlowSession.find({
-    status: "active",
-    lastActivityAt: { $lt: cutoff },
-  });
+  const now = new Date();
+  const activeSessions = await WabaFlowSession.find({ status: "active" });
 
-  for (const session of staleSessions) {
+  for (const session of activeSessions) {
+    // Skip sessions waiting for a drip that hasn't fired yet
+    if (session.dripScheduledAt && session.dripScheduledAt > now) continue;
+
     const flow = await WabaFlow.findById(session.flow);
-    if (flow) await endSession(session, flow, "timeout");
+    if (!flow) continue;
+
+    const timeoutHours   = flow.timeoutHours   ?? 24;
+    const timeoutMinutes = flow.timeoutMinutes  ?? 0;
+    const timeoutMs = ((timeoutHours * 60) + timeoutMinutes) * 60 * 1000;
+    if (timeoutMs <= 0) continue;
+
+    const cutoff = new Date(now.getTime() - timeoutMs);
+    if (session.lastActivityAt >= cutoff) continue;
+
+    // Send configured timeout reply before ending session
+    if (flow.timeoutReply?.trim()) {
+      try {
+        const companyAdmin = await User.findById(session.companyAdmin).select("whatsappWaba").lean();
+        const { phoneNumberId, accessToken } = companyAdmin?.whatsappWaba || {};
+        if (phoneNumberId && accessToken) {
+          await sendWabaMessage(phoneNumberId, accessToken, session.contactPhone, {
+            type: "text",
+            text: { body: flow.timeoutReply.trim() },
+          }).catch(e => console.error("[flowEngine:timeout] send failed:", e.message));
+        }
+      } catch (e) {
+        console.error("[flowEngine:timeout] failed to send timeout reply:", e.message);
+      }
+    }
+
+    await endSession(session, flow, "timeout");
   }
 };
 
@@ -887,10 +1740,66 @@ const triggerNewContactFlows = async (companyAdminId, phone) => {
   }
 };
 
+/* ─────────────────────────────────────────────
+   EXECUTE A DRIP NODE — called by EventBridge
+───────────────────────────────────────────── */
+const executeDripNode = async (sessionId, nodeId) => {
+  const session = await WabaFlowSession.findById(sessionId);
+  if (!session || session.status !== "active" || session.currentNodeId !== nodeId) {
+    console.log(`[drip] skip — session=${sessionId} status=${session?.status} currentNode=${session?.currentNodeId} expected=${nodeId}`);
+    return;
+  }
+  const flow = await WabaFlow.findById(session.flow);
+  if (!flow) { console.error("[drip] flow not found for session:", sessionId); return; }
+
+  const node = flow.nodes.find(n => n.id === nodeId);
+  if (!node || node.type !== "drip") { console.error("[drip] node not found or wrong type:", nodeId); return; }
+
+  const companyAdmin = await User.findById(session.companyAdmin).select("whatsappWaba").lean();
+  const { phoneNumberId, accessToken } = companyAdmin?.whatsappWaba || {};
+
+  if (phoneNumberId && accessToken && node.data?.message) {
+    const variables = await buildVariablesMap(session);
+    const message = resolveVariables(node.data.message, variables);
+    const metaResult = await sendWabaMessage(phoneNumberId, accessToken, session.contactPhone, {
+      type: "text",
+      text: { body: message },
+    }).catch(e => { console.error("[drip] send failed:", e.message); return null; });
+
+    await WhatsAppMessage.create({
+      userId: session.companyAdmin, to: session.contactPhone, from: phoneNumberId, phoneNumberId,
+      direction: "outgoing", messageType: "text", conversationId: session.contactPhone,
+      messageTimestamp: new Date(), metaMessageId: metaResult?.messages?.[0]?.id || null,
+      status: "sent", content: { text: message },
+    }).catch(() => {});
+
+    await pushWsMessageToUser(session.companyAdmin.toString(), {
+      type: "whatsapp_message",
+      message: {
+        from: session.contactPhone,
+        id: metaResult?.messages?.[0]?.id || `drip_${Date.now()}`,
+        type: "text",
+        direction: "outgoing",
+        text: message,
+        senderName: "Automation",
+        timestamp: String(Math.floor(Date.now() / 1000)),
+      },
+    }).catch(() => {});
+  }
+
+  // Clear drip tracking for this node
+  session.dripScheduledAt = null;
+  session.dripScheduleNames = (session.dripScheduleNames || []).filter(n => !n.endsWith(nodeId));
+  session.markModified("dripScheduleNames");
+
+  await advanceSession(session, flow, node, null);
+};
+
 module.exports = {
   handleIncomingMessage,
   executeNode,
   startFlowSession,
   timeoutStaleSessions,
   triggerNewContactFlows,
+  executeDripNode,
 };

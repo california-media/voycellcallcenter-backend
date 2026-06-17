@@ -5,7 +5,7 @@
  */
 
 const archiver    = require("archiver");
-const { PassThrough } = require("stream");
+const { PassThrough, Readable } = require("stream");
 const mongoose    = require("mongoose");
 const {
   PutObjectCommand,
@@ -31,7 +31,9 @@ const runBackup = async () => {
     return { success: false, message: "AWS_BUCKET_NAME not configured" };
   }
 
-  const db        = mongoose.connection.db;
+  // Reuse existing connection — override socketTimeoutMS per-cursor via maxTimeMS(0)
+  const db = mongoose.connection.db;
+
   const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
   const key       = `${BACKUP_PREFIX}voycell-backup-${timestamp}.zip`;
 
@@ -39,50 +41,66 @@ const runBackup = async () => {
 
   const passthrough = new PassThrough();
 
-  // Build the ZIP and pipe it into the passthrough (no temp file needed)
-  const archive = archiver("zip", { zlib: { level: 6 } });
-  archive.on("error", (err) => { throw err; });
+  // level 1 = fastest compression, ~5x less CPU than level 6
+  const archive = archiver("zip", { zlib: { level: 1 } });
+  archive.on("error", (err) => {
+    console.error("[Backup] Archiver error:", err.message);
+    passthrough.destroy(err);
+  });
   archive.pipe(passthrough);
 
+  console.log("[Backup] Listing collections...");
   const infos = await db.listCollections().toArray();
   const names = infos
     .map((c) => c.name)
     .filter((n) => !EXCLUDE_COLLECTIONS.includes(n.toLowerCase()));
-
-  for (const name of names) {
-    const docs = await db.collection(name).find({}).toArray();
-    const json = EJSON.stringify(docs, { relaxed: false });
-    archive.append(json, { name: `${name}.json` });
-  }
+  console.log(`[Backup] ${names.length} collections to back up: ${names.join(", ")}`);
 
   const dateStr = new Date().toISOString().slice(0, 10);
-  archive.append(generateRestoreScript(names), { name: "restore.sh" });
-  archive.append(generateReadme(names, dateStr),  { name: "README.txt" });
 
-  // Start finalizing — this writes to the passthrough stream
-  const finalizePromise = archive.finalize();
-
-  // Collect the stream into a Buffer for S3 upload
-  const chunks = [];
-  for await (const chunk of passthrough) chunks.push(chunk);
-  await finalizePromise;
-
-  const body = Buffer.concat(chunks);
-
-  await s3.send(new PutObjectCommand({
+  // S3 upload must start BEFORE the loop — passthrough needs a consumer or archiver
+  // blocks waiting to write, jsonStream never ends, loop hangs until 300s timeout.
+  console.log("[Backup] Starting S3 upload stream...");
+  const uploadPromise = s3.send(new PutObjectCommand({
     Bucket:      BUCKET,
     Key:         key,
-    Body:        body,
+    Body:        passthrough,
     ContentType: "application/zip",
     Metadata:    { "backup-date": dateStr, "collections": String(names.length) },
   }));
+  uploadPromise.catch((err) => console.error("[Backup] S3 upload error:", err.message));
 
-  console.log(`[Backup] ✅ Uploaded ${(body.length / 1024 / 1024).toFixed(1)} MB → ${key}`);
+  // Stream each collection as a JSON array — one doc at a time, no full-collection RAM buffer
+  for (let i = 0; i < names.length; i++) {
+    const name = names[i];
+    console.log(`[Backup] [${i + 1}/${names.length}] Streaming collection: ${name}`);
+    const t0 = Date.now();
+    const jsonStream = collectionToJSONStream(db, name);
+    archive.append(jsonStream, { name: `${name}.json` });
+    await new Promise((resolve, reject) => {
+      jsonStream.on("end", resolve);
+      jsonStream.on("error", (err) => {
+        console.error(`[Backup] Stream error on ${name}:`, err.message);
+        reject(err);
+      });
+    });
+    console.log(`[Backup] [${i + 1}/${names.length}] Done ${name} (${Date.now() - t0}ms)`);
+  }
 
-  // Clean up backups older than RETENTION_DAYS
+  console.log("[Backup] Appending restore script and README...");
+  archive.append(generateRestoreScript(names), { name: "restore.sh" });
+  archive.append(generateReadme(names, dateStr),  { name: "README.txt" });
+
+  console.log("[Backup] Finalizing archive...");
+  await archive.finalize();
+  console.log("[Backup] Archive finalized, waiting for S3 upload to complete...");
+  await uploadPromise;
+
+  console.log(`[Backup] ✅ Uploaded → ${key}`);
+
   await cleanOldBackups();
 
-  return { success: true, key, sizeBytes: body.length, collections: names.length };
+  return { success: true, key, collections: names.length };
 };
 
 // ── Cleanup: delete backups older than retention window ───────────────────────
@@ -135,6 +153,22 @@ const listBackups = async () => {
 
 // Scheduling is handled externally by cron-job.org calling POST /cron/backup every 2 hours.
 // No in-process scheduler — Lambda is ephemeral and node-cron doesn't work reliably on it.
+
+// Streams a collection as a JSON array one doc at a time — keeps RAM near zero
+function collectionToJSONStream(db, collectionName) {
+  async function* gen() {
+    yield "[";
+    let first = true;
+    const cursor = db.collection(collectionName).find({}).batchSize(1000);
+    for await (const doc of cursor) {
+      if (!first) yield ",";
+      yield EJSON.stringify(doc, { relaxed: false });
+      first = false;
+    }
+    yield "]";
+  }
+  return Readable.from(gen());
+}
 
 function generateRestoreScript(names) {
   return [

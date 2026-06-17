@@ -125,9 +125,9 @@ const deleteEmailBatchSchedule = async (jobId, batchIndex) => {
  */
 const ensureWabaSessionTimeoutSchedule = async () => {
   const scheduleParams = {
-    Name: "waba-session-timeout-hourly",
+    Name: "waba-session-timeout-5min",
     GroupName: "default",
-    ScheduleExpression: "rate(1 hour)",
+    ScheduleExpression: "rate(5 minutes)",
     FlexibleTimeWindow: { Mode: "OFF" },
     Target: {
       Arn: process.env.SCHEDULE_LAMBDA_ARN,
@@ -138,14 +138,44 @@ const ensureWabaSessionTimeoutSchedule = async () => {
 
   try {
     await client.send(new CreateScheduleCommand(scheduleParams));
-    console.log("[EventBridge] WABA session timeout schedule created (hourly)");
+    console.log("[EventBridge] WABA session timeout schedule created (every 5 min)");
   } catch (err) {
     if (err.name === "ConflictException") {
       // Schedule already exists — update it to ensure target is current
       await client.send(new UpdateScheduleCommand(scheduleParams));
-      console.log("[EventBridge] WABA session timeout schedule updated (already existed)");
+      console.log("[EventBridge] WABA session timeout schedule updated (every 5 min)");
     } else {
       console.error("[EventBridge] Failed to create WABA session timeout schedule:", err.message);
+    }
+  }
+};
+
+// ── Drip node schedules ───────────────────────────────────────────────────────
+
+const createDripSchedule = async ({ scheduleName, scheduleTime, sessionId, nodeId }) => {
+  const command = new CreateScheduleCommand({
+    Name:                 scheduleName,
+    GroupName:            "default",
+    ScheduleExpression:   `at(${scheduleTime})`,
+    FlexibleTimeWindow:   { Mode: "OFF" },
+    ActionAfterCompletion: "DELETE",
+    Target: {
+      Arn:    process.env.SCHEDULE_LAMBDA_ARN,
+      RoleArn: process.env.SCHEDULER_ROLE_ARN,
+      Input:  JSON.stringify({ type: "WABA_DRIP_EXECUTE", sessionId, nodeId }),
+    },
+  });
+  await client.send(command);
+  console.log(`[Drip] Schedule created: ${scheduleName} at ${scheduleTime}`);
+};
+
+const deleteDripSchedule = async (scheduleName) => {
+  try {
+    await client.send(new DeleteScheduleCommand({ Name: scheduleName, GroupName: "default" }));
+    console.log(`[Drip] Schedule deleted: ${scheduleName}`);
+  } catch (err) {
+    if (err.name !== "ResourceNotFoundException") {
+      console.error(`[Drip] Error deleting schedule ${scheduleName}:`, err.message);
     }
   }
 };
@@ -156,4 +186,6 @@ module.exports = {
   createEmailBatchSchedule,
   deleteEmailBatchSchedule,
   ensureWabaSessionTimeoutSchedule,
+  createDripSchedule,
+  deleteDripSchedule,
 };
