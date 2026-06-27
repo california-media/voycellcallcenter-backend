@@ -327,7 +327,8 @@ async function fetchAndStoreForAgent({ agent, companyAdminId, allowedCreatedById
   let inserted = 0;
   let skippedDuplicate = 0;
 
-
+  const companyUser = await User.findById(companyAdminId).select("autoTranscribeEnabled");
+  const autoTranscribeEnabled = !!companyUser?.autoTranscribeEnabled;
 
   for (const { call, callId, extensionNumber, extensionPhone } of finalList) {
     if (!callId) continue;
@@ -444,13 +445,10 @@ async function fetchAndStoreForAgent({ agent, companyAdminId, allowedCreatedById
         const savedCall = await CallHistory.create(dbPayload);
         inserted++;
 
-        if (savedCall.record_file) {
-          const companyUser = await User.findById(companyAdminId).select("autoTranscribeEnabled");
-          if (companyUser?.autoTranscribeEnabled) {
-            analyzeCall(savedCall._id, companyAdminId).catch((err) =>
-              console.error("[AI] Auto-transcribe error:", err.message)
-            );
-          }
+        if (savedCall.record_file && autoTranscribeEnabled) {
+          analyzeCall(savedCall._id, companyAdminId).catch((err) =>
+            console.error("[AI] Auto-transcribe error:", err.message)
+          );
         }
 
       } catch (createErr) {

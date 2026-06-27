@@ -79,22 +79,23 @@ async function downloadRecordingBuffer(agentUserId, recordFile) {
   return Buffer.from(audioResponse.data);
 }
 
-async function analyzeCall(callHistoryId, companyId) {
-  let analysis = await CallAnalysis.findOne({ callHistoryId });
+const MAX_INLINE_BYTES = 18 * 1024 * 1024; // 18 MB — Gemini inline limit is 20 MB decoded
 
-  if (!analysis) {
-    analysis = await CallAnalysis.create({ callHistoryId, companyId, status: "processing" });
-  } else {
-    analysis.status = "processing";
-    analysis.error = undefined;
-    await analysis.save();
-  }
+async function analyzeCall(callHistoryId, companyId) {
+  const analysis = await CallAnalysis.findOneAndUpdate(
+    { callHistoryId },
+    { $set: { status: "processing", companyId, error: null }, $setOnInsert: { callHistoryId, companyId } },
+    { upsert: true, new: true }
+  );
 
   try {
     const callHistory = await CallHistory.findById(callHistoryId);
     if (!callHistory?.record_file) throw new Error("No recording file for this call");
 
     const audioBuffer = await downloadRecordingBuffer(callHistory.userId, callHistory.record_file);
+    if (audioBuffer.length > MAX_INLINE_BYTES) {
+      throw new Error(`Recording too large for analysis (${Math.round(audioBuffer.length / 1024 / 1024)} MB, limit 18 MB)`);
+    }
     const mimeType = getAudioMimeType(callHistory.record_file);
 
     const model = getGeminiModel();
@@ -143,6 +144,14 @@ exports.analyzeCallHandler = async (req, res) => {
     const { callHistoryId } = req.params;
     const companyId = req.user.companyId || req.user._id;
 
+    const callHistory = await CallHistory.findById(callHistoryId).select("userId companyAdminId");
+    if (!callHistory) return res.status(404).json({ status: "error", message: "Call not found" });
+
+    const callCompany = callHistory.companyAdminId || callHistory.userId;
+    if (String(callCompany) !== String(companyId) && req.user.role !== "superadmin") {
+      return res.status(403).json({ status: "error", message: "Access denied" });
+    }
+
     analyzeCall(callHistoryId, companyId).catch((err) =>
       console.error("[AI] analyzeCall error:", err.message)
     );
@@ -156,7 +165,11 @@ exports.analyzeCallHandler = async (req, res) => {
 // GET /ai/analyze-call/:callHistoryId — poll for result
 exports.getCallAnalysisHandler = async (req, res) => {
   try {
-    const analysis = await CallAnalysis.findOne({ callHistoryId: req.params.callHistoryId });
+    const companyId = req.user.companyId || req.user._id;
+    const query = req.user.role === "superadmin"
+      ? { callHistoryId: req.params.callHistoryId }
+      : { callHistoryId: req.params.callHistoryId, companyId };
+    const analysis = await CallAnalysis.findOne(query);
     if (!analysis) return res.status(404).json({ status: "error", message: "No analysis found" });
     res.json({ status: "success", data: analysis });
   } catch (err) {

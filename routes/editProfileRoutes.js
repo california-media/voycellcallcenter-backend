@@ -1,4 +1,5 @@
 const { Router } = require("express");
+const { Types } = require("mongoose");
 const {
   editProfile,
   updateContactStatuses,
@@ -126,6 +127,9 @@ router.patch("/ai-settings", checkAccountStatus, async (req, res) => {
       return res.status(400).json({ status: "error", message: "autoTranscribeEnabled must be a boolean" });
     }
     // SuperAdmin can pass userId to update another company's setting
+    if (req.user.role === "superadmin" && userId && !Types.ObjectId.isValid(userId)) {
+      return res.status(400).json({ status: "error", message: "Invalid userId" });
+    }
     const targetId = (req.user.role === "superadmin" && userId) ? userId : req.user._id;
     await User.findByIdAndUpdate(targetId, { autoTranscribeEnabled });
     res.json({ status: "success", autoTranscribeEnabled });
