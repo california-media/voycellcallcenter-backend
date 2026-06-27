@@ -18,6 +18,7 @@ const Notification                             = require("../models/Notification
 const DIDAssignment                            = require("../models/DIDAssignment");
 const LiveCallBilling                          = require("../models/LiveCallBilling");
 const { findCallRateByLPM, normalizeDigits }   = require("../utils/callRateLPM");
+const { analyzeCall } = require("./aiController");
 
 // ── Billing helpers ───────────────────────────────────────────────────────────
 function isRealDID(number) {
@@ -440,8 +441,17 @@ async function fetchAndStoreForAgent({ agent, companyAdminId, allowedCreatedById
       };
 
       try {
-        await CallHistory.create(dbPayload);
+        const savedCall = await CallHistory.create(dbPayload);
         inserted++;
+
+        if (savedCall.record_file) {
+          const companyUser = await User.findById(companyAdminId).select("autoTranscribeEnabled");
+          if (companyUser?.autoTranscribeEnabled) {
+            analyzeCall(savedCall._id, companyAdminId).catch((err) =>
+              console.error("[AI] Auto-transcribe error:", err.message)
+            );
+          }
+        }
 
       } catch (createErr) {
         console.log(`[CDR-INSERT] ✗ FAILED to save | ext=${extensionNumber} | id=${callId} | error=${createErr.message}`);
