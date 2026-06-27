@@ -2,6 +2,162 @@
 const multer  = require("multer");
 const { Readable } = require("stream");
 
+const axios = require("axios");
+const { GoogleGenerativeAI } = require("@google/generative-ai");
+const CallAnalysis = require("../models/CallAnalysis");
+const CallHistory = require("../models/CallHistory");
+const User = require("../models/userModel");
+const { getDeviceToken } = require("../services/yeastarTokenService");
+
+const ANALYSIS_PROMPT = `You are a professional call center quality analyst. Analyze the provided phone call audio recording.
+
+Identify exactly two speakers:
+- AGENT: the call center representative (speaks first with a professional greeting, formal/consistent tone)
+- CUSTOMER: the caller (variable tone, has an issue or inquiry)
+
+Return a JSON object with EXACTLY this structure (raw JSON only, no markdown wrapper):
+{
+  "transcript": "<full verbatim transcript of the entire call>",
+  "language": "<primary language(s) detected, e.g. 'Arabic', 'English', 'Arabic/English'>",
+  "conversation": [
+    { "speaker": "Agent", "text": "<what they said>", "timestampSeconds": 0 },
+    { "speaker": "Customer", "text": "<what they said>", "timestampSeconds": 5 }
+  ],
+  "summary": "<2-3 sentence summary of the call>",
+  "sentiment": {
+    "overall": "<positive|neutral|negative|mixed>",
+    "agentTone": "<e.g. professional, friendly, rushed, abrupt>",
+    "customerTone": "<e.g. polite, frustrated, angry, satisfied>",
+    "customerEmotion": "<e.g. satisfied, frustrated, confused, angry, happy>"
+  },
+  "tags": ["<topic tags: e.g. billing, complaint, technical, resolved, refund, new-customer>"],
+  "agentScore": {
+    "overall": <integer 0-10>,
+    "greetedProperly": <true if agent introduced themselves and greeted warmly>,
+    "closedProperly": <true if agent thanked customer and closed professionally>,
+    "interruptedCustomer": <true if agent interrupted customer mid-sentence at least once>,
+    "talkTimeRatioPercent": <integer 0-100, percentage of total call time the agent spoke>,
+    "scriptComplianceScore": <integer 0-10, adherence to professional call handling standards>,
+    "notes": "<2-3 sentences of coaching feedback: what the agent did well and what to improve>"
+  },
+  "issueResolved": <true if the customer's issue was resolved on this call>,
+  "escalationFlag": <true if customer demanded a supervisor or was extremely hostile>,
+  "actionItems": ["<follow-up action 1>", "<follow-up action 2>"]
+}`;
+
+async function downloadRecordingBuffer(agentUserId, recordFile) {
+  const user = await User.findById(agentUserId).select("PBXDetails");
+  if (!user?.PBXDetails?.assignedDeviceId) throw new Error("Agent has no assigned PBX device");
+
+  const { assignedDeviceId, PBX_BASE_URL } = user.PBXDetails;
+  const token = await getDeviceToken(assignedDeviceId, "pbx");
+
+  const step1 = await axios.get(
+    `${PBX_BASE_URL}/recording/download?access_token=${token}&file=${encodeURIComponent(recordFile)}`
+  );
+  if (!step1.data?.download_resource_url) {
+    throw new Error("Yeastar did not return download_resource_url");
+  }
+
+  const mediaBaseUrl = (() => {
+    try { return `${new URL(PBX_BASE_URL).protocol}//${new URL(PBX_BASE_URL).host}`; }
+    catch { return PBX_BASE_URL; }
+  })();
+
+  const audioResponse = await axios.get(
+    `${mediaBaseUrl}${step1.data.download_resource_url}?access_token=${token}`,
+    { responseType: "arraybuffer" }
+  );
+  return Buffer.from(audioResponse.data);
+}
+
+async function analyzeCall(callHistoryId, companyId) {
+  let analysis = await CallAnalysis.findOne({ callHistoryId });
+
+  if (!analysis) {
+    analysis = await CallAnalysis.create({ callHistoryId, companyId, status: "processing" });
+  } else {
+    analysis.status = "processing";
+    analysis.error = undefined;
+    await analysis.save();
+  }
+
+  try {
+    const callHistory = await CallHistory.findById(callHistoryId);
+    if (!callHistory?.record_file) throw new Error("No recording file for this call");
+
+    const audioBuffer = await downloadRecordingBuffer(callHistory.userId, callHistory.record_file);
+
+    const model = new GoogleGenerativeAI(process.env.GEMINI_API_KEY)
+      .getGenerativeModel({ model: "gemini-2.5-flash" });
+
+    const result = await model.generateContent({
+      contents: [{
+        role: "user",
+        parts: [
+          { inlineData: { data: audioBuffer.toString("base64"), mimeType: "audio/wav" } },
+          { text: ANALYSIS_PROMPT },
+        ],
+      }],
+      generationConfig: { responseMimeType: "application/json" },
+    });
+
+    const parsed = JSON.parse(result.response.text());
+
+    Object.assign(analysis, {
+      status: "completed",
+      transcript: parsed.transcript,
+      language: parsed.language,
+      conversation: parsed.conversation || [],
+      summary: parsed.summary,
+      sentiment: parsed.sentiment,
+      tags: parsed.tags || [],
+      agentScore: parsed.agentScore,
+      issueResolved: parsed.issueResolved,
+      escalationFlag: parsed.escalationFlag,
+      actionItems: parsed.actionItems || [],
+      analyzedAt: new Date(),
+      error: undefined,
+    });
+    await analysis.save();
+    return analysis;
+  } catch (err) {
+    analysis.status = "failed";
+    analysis.error = err.message;
+    await analysis.save();
+    throw err;
+  }
+}
+
+// POST /ai/analyze-call/:callHistoryId — triggers analysis (non-blocking)
+exports.analyzeCallHandler = async (req, res) => {
+  try {
+    const { callHistoryId } = req.params;
+    const companyId = req.user.companyId || req.user._id;
+
+    analyzeCall(callHistoryId, companyId).catch((err) =>
+      console.error("[AI] analyzeCall error:", err.message)
+    );
+
+    res.json({ status: "success", message: "Analysis started" });
+  } catch (err) {
+    res.status(500).json({ status: "error", message: err.message });
+  }
+};
+
+// GET /ai/analyze-call/:callHistoryId — poll for result
+exports.getCallAnalysisHandler = async (req, res) => {
+  try {
+    const analysis = await CallAnalysis.findOne({ callHistoryId: req.params.callHistoryId });
+    if (!analysis) return res.status(404).json({ status: "error", message: "No analysis found" });
+    res.json({ status: "success", data: analysis });
+  } catch (err) {
+    res.status(500).json({ status: "error", message: err.message });
+  }
+};
+
+exports.analyzeCall = analyzeCall;
+
 // const getOpenAI = () => new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
 
 // ── POST /ai/generate-content ─────────────────────────────────────────────────
