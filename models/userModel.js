@@ -319,6 +319,11 @@ const userSchema = new Schema(
       default: false,
     },
 
+    autoTranscribeEnabled: {
+      type: Boolean,
+      default: false,
+    },
+
     // SUPER ADMIN → Device Level
     // 🔹 Multiple PBX Devices — Super Admin Only
     PBXDevices: [
