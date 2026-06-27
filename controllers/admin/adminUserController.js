@@ -249,7 +249,7 @@ exports.getAllUsersByCompanyAdmin = async (req, res) => {
 exports.editAgent = async (req, res) => {
   try {
     const { id } = req.params;
-    const { firstname, lastname, email, isWaba = false } = req.body;
+    const { firstname, lastname, email, isWaba = false, transcriptionEnabled } = req.body;
     const companyAdminId = req.user._id;
 
     // Find the user and verify ownership
@@ -304,6 +304,7 @@ exports.editAgent = async (req, res) => {
     // Update other fields
     if (firstname !== undefined) user.firstname = firstname;
     if (lastname !== undefined) user.lastname = lastname;
+    if (typeof transcriptionEnabled === "boolean") user.transcriptionEnabled = transcriptionEnabled;
 
     /* ================================
    WABA Assign / Unassign Logic

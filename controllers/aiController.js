@@ -179,6 +179,35 @@ exports.getCallAnalysisHandler = async (req, res) => {
 
 exports.analyzeCall = analyzeCall;
 
+// In-memory per-call transcription overrides keyed by extensionNumber.
+// Each extension can only be on one call at a time, so this is safe without a DB.
+// Entries: { action: 'analyze'|'skip', expiresAt: number }
+const transcriptionOverrides = new Map();
+
+// POST /ai/call-transcription-override
+// Body: { extensionNumber, action: 'analyze'|'skip' }
+exports.setCallTranscriptionOverrideHandler = (req, res) => {
+  const { extensionNumber, action } = req.body;
+  if (!extensionNumber || !["analyze", "skip"].includes(action)) {
+    return res.status(400).json({ status: "error", message: "extensionNumber and action ('analyze'|'skip') required" });
+  }
+  transcriptionOverrides.set(String(extensionNumber), {
+    action,
+    expiresAt: Date.now() + 10 * 60 * 1000, // 10-minute TTL
+  });
+  res.json({ status: "success" });
+};
+
+// Called by CDR handler — checks and consumes a pending override for this extension
+exports.consumeTranscriptionOverride = (extensionNumber) => {
+  const key = String(extensionNumber);
+  const entry = transcriptionOverrides.get(key);
+  if (!entry) return null;
+  transcriptionOverrides.delete(key);
+  if (entry.expiresAt < Date.now()) return null;
+  return entry.action;
+};
+
 // const getOpenAI = () => new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
 
 // ── POST /ai/generate-content ─────────────────────────────────────────────────

@@ -18,7 +18,7 @@ const Notification                             = require("../models/Notification
 const DIDAssignment                            = require("../models/DIDAssignment");
 const LiveCallBilling                          = require("../models/LiveCallBilling");
 const { findCallRateByLPM, normalizeDigits }   = require("../utils/callRateLPM");
-const { analyzeCall } = require("./aiController");
+const { analyzeCall, consumeTranscriptionOverride } = require("./aiController");
 
 // ── Billing helpers ───────────────────────────────────────────────────────────
 function isRealDID(number) {
@@ -445,10 +445,14 @@ async function fetchAndStoreForAgent({ agent, companyAdminId, allowedCreatedById
         const savedCall = await CallHistory.create(dbPayload);
         inserted++;
 
-        if (savedCall.record_file && autoTranscribeEnabled) {
-          analyzeCall(savedCall._id, companyAdminId).catch((err) =>
-            console.error("[AI] Auto-transcribe error:", err.message)
-          );
+        if (savedCall.record_file) {
+          const override = consumeTranscriptionOverride(extensionNumber);
+          const shouldAnalyze = override === "analyze" || (override !== "skip" && autoTranscribeEnabled);
+          if (shouldAnalyze) {
+            analyzeCall(savedCall._id, companyAdminId).catch((err) =>
+              console.error("[AI] Auto-transcribe error:", err.message)
+            );
+          }
         }
 
       } catch (createErr) {
