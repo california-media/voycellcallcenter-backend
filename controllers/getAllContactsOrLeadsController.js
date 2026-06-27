@@ -191,7 +191,7 @@ exports.getAllContactsOrLeads = async (req, res) => {
       .sort(sorted ? { firstname: 1, lastname: 1 } : { createdAt: -1, _id: -1 })
       .skip(skip)
       .limit(perPage)
-      .select("-__v -updatedAt")
+      .select("-__v -updatedAt -tasks -meetings -activities -attachments -notes")
       .lean();
 
 

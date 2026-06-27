@@ -188,6 +188,7 @@ const signupWithEmail = async (req, res) => {
       password,
       firstname = "",
       lastname = "",
+      telephone = "",
       verifyToken = "",
     } = req.body;
 
@@ -431,6 +432,7 @@ const signupWithEmail = async (req, res) => {
       password,
       firstname,
       lastname,
+      ...(telephone ? { telephone: telephone.replace(/\D/g, "") } : {}),
       isVerified: false,
       signupMethod: "email",
       role: "companyAdmin",
@@ -464,10 +466,25 @@ const signupWithEmail = async (req, res) => {
     }
 
     // Send verification email
-
     await sendVerificationEmail(newUser.email, verificationLink);
 
-    // newUser.isActive = true; // mark as active
+    // Fire-and-forget: trigger superAdmin's "newCompanyAdmin" automation flows
+    (async () => {
+      try {
+        const superAdmin = await User.findOne({ role: "superadmin" }).select("_id whatsappWaba").lean();
+        if (superAdmin?.whatsappWaba?.phoneNumberId && superAdmin?.whatsappWaba?.accessToken) {
+          const { checkNewRegistrationFlows } = require("../services/wabaFlowEngine");
+          const phone = newUser.telephone || newUser.phonenumbers?.[0]?.number;
+          await checkNewRegistrationFlows(superAdmin._id, {
+            phone,
+            firstname: newUser.firstname || "",
+            email:     newUser.email     || "",
+          });
+        }
+      } catch (e) {
+        console.error("[signup] newCompanyAdmin flow trigger failed:", e.message);
+      }
+    })();
 
     return res.status(201).json({
       status: "success",

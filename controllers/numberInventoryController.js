@@ -4,6 +4,7 @@ const DIDTransaction = require("../models/DIDTransaction");
 const DIDLogicSettings = require("../models/DIDLogicSettings");
 const User = require("../models/userModel");
 const { getFlagEmoji, getKYCRequirements } = require("../utils/didCountryData");
+const { findCallRatesBulk } = require("../utils/callRateLPM");
 
 function applyMargin(basePrice, marginPercent) {
   return parseFloat((basePrice * (1 + marginPercent / 100)).toFixed(4));
@@ -129,13 +130,20 @@ const getNumbersByCity = async (req, res) => {
 
     const total = pagination?.total ?? result?.total ?? result?.count ?? dids.length;
 
+    // Bulk outbound call-rate lookup (1 DB query regardless of page size)
+    const rateMap = await findCallRatesBulk(dids.map((d) => String(d.number))).catch(() => ({}));
+    const enriched = dids.map((d) => ({
+      ...d,
+      outboundRate: rateMap[String(d.number)]?.customerRate ?? null,
+    }));
+
     // Get country name from first DID for KYC lookup
-    const countryName = dids[0]?.country || "";
+    const countryName = enriched[0]?.country || "";
     const kyc = countryName ? getKYCRequirements(countryName) : { required: false };
 
     res.json({
       success: true,
-      data: dids,
+      data: enriched,
       total,
       pagination,
       kyc,
@@ -211,9 +219,16 @@ const searchNumbers = async (req, res) => {
 
     const total = pagination?.total ?? result?.total ?? result?.count ?? dids.length;
 
+    // Bulk outbound call-rate lookup (1 DB query regardless of page size)
+    const rateMap = await findCallRatesBulk(dids.map((d) => String(d.number))).catch(() => ({}));
+    const enriched = dids.map((d) => ({
+      ...d,
+      outboundRate: rateMap[String(d.number)]?.customerRate ?? null,
+    }));
+
     res.json({
       success: true,
-      data: dids,
+      data: enriched,
       total,
       pagination,
     });

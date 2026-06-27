@@ -567,6 +567,8 @@ const userSchema = new Schema(
         profilePictureS3Url: String
       },
 
+      lastTemplateSyncAt: { type: Date },
+
       webhook: {
         callbackUrl: String,
         verifyToken: String

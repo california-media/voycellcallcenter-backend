@@ -646,6 +646,16 @@ module.exports.handler = async (event, context) => {
     }
 
     /* ================================
+       5b️⃣ WABA DELAY EXECUTE
+    ================================= */
+    if (event?.type === "WABA_DELAY_EXECUTE") {
+      const { executeDelayNode } = require("./services/wabaFlowEngine");
+      await executeDelayNode(event.sessionId, event.nodeId);
+      console.log(`[EventBridge] WABA_DELAY_EXECUTE completed session=${event.sessionId} node=${event.nodeId}`);
+      return { statusCode: 200, body: JSON.stringify({ success: true }) };
+    }
+
+    /* ================================
        6️⃣ NORMAL API REQUEST
     ================================= */
 

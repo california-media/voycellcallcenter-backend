@@ -14,6 +14,7 @@ const WabaFlowSession = require("../models/WabaFlowSession");
 const WabaFlow = require("../models/WabaFlow");
 const MetaFlow = require("../models/MetaFlow");
 const { downloadMetaMedia } = require("../services/metaMedia");
+const { decryptFlowRequest, getPrivateKeyPem } = require("../services/wabaFlowEncryption");
 const { uploadWhatsAppMediaToS3, uploadWhatsAppMediaProfileToS3 } = require("../utils/uploadWhatsAppMedia");
 const { createCampaignSchedule, deleteCampaignSchedule } = require("../services/awsScheduler");
 const { DeleteObjectCommand } = require("@aws-sdk/client-s3");
@@ -1198,9 +1199,26 @@ async function findNameFromCRM({ userId, role, waId }) {
     }
 
     if (role === "superadmin") {
+        // 1️⃣ Superadmin's own contacts/leads
         let record =
             await Contact.findOne({ ...phoneQuery, createdBy: userId }) ||
             await Lead.findOne({ ...phoneQuery, createdBy: userId });
+
+        if (record) {
+            return `${record.firstname || ""} ${record.lastname || ""}`.trim();
+        }
+
+        // 2️⃣ Search across ALL company admins and their agents — superadmin-only
+        const allCompanyAdmins = await User.find({ role: "companyAdmin" }, { _id: 1 }).lean();
+        const allAgents        = await User.find({ role: "user" },         { _id: 1 }).lean();
+        const allOwnerIds = [
+            ...allCompanyAdmins.map(u => u._id),
+            ...allAgents.map(u => u._id),
+        ];
+
+        record =
+            await Contact.findOne({ ...phoneQuery, createdBy: { $in: allOwnerIds } }) ||
+            await Lead.findOne({ ...phoneQuery, createdBy: { $in: allOwnerIds } });
 
         if (record) {
             return `${record.firstname || ""} ${record.lastname || ""}`.trim();
@@ -1278,8 +1296,28 @@ function parseWhatsAppMessage(msg) {
 
         // WhatsApp Flow submission response
         if (msg.interactive?.type === "nfm_reply") {
+            console.log("[nfm_reply] raw response_json:", msg.interactive.nfm_reply?.response_json);
             try {
-                content.flowResponseData = JSON.parse(msg.interactive.nfm_reply?.response_json || "{}");
+                const parsed = JSON.parse(msg.interactive.nfm_reply?.response_json || "{}");
+                if (parsed.encrypted_flow_data && parsed.encrypted_aes_key && parsed.initial_vector) {
+                    // Encrypted response — decrypt with RSA private key
+                    const privatePem = getPrivateKeyPem();
+                    if (privatePem) {
+                        try {
+                            const { decryptedBody } = decryptFlowRequest(parsed, privatePem);
+                            content.flowResponseData = decryptedBody;
+                        } catch (decryptErr) {
+                            console.error("[webhook:nfm_reply] decryption failed:", decryptErr.message);
+                            content.flowResponseData = {};
+                        }
+                    } else {
+                        console.warn("[webhook:nfm_reply] WABA_FLOW_PRIVATE_KEY not set — cannot decrypt response_json");
+                        content.flowResponseData = {};
+                    }
+                } else {
+                    // Plain JSON (unencrypted static flow)
+                    content.flowResponseData = parsed;
+                }
             } catch (_) {
                 content.flowResponseData = {};
             }
@@ -2697,6 +2735,19 @@ exports.sendTemplateMessage = async (req, res) => {
                         index
                     });
                 }
+
+                // FLOW
+                if (btn.type === "FLOW") {
+                    const flowParam = params.buttons?.[index];
+                    if (flowParam) {
+                        components.push({
+                            type: "button",
+                            sub_type: "flow",
+                            index,
+                            parameters: [flowParam]
+                        });
+                    }
+                }
             });
         }
 
@@ -3250,6 +3301,19 @@ exports.sendTemplateBulkMessage = async (req, res) => {
                         sub_type: "voice_call",
                         index
                     });
+                }
+
+                // FLOW
+                if (btn.type === "FLOW") {
+                    const flowParam = params.buttons?.[index];
+                    if (flowParam) {
+                        components.push({
+                            type: "button",
+                            sub_type: "flow",
+                            index,
+                            parameters: [flowParam]
+                        });
+                    }
                 }
             });
         }
@@ -3941,16 +4005,26 @@ exports.getWhatsappConversations = async (req, res) => {
 
         const companyAdminObjectId = new mongoose.Types.ObjectId(companyAdminId);
 
-        // 🔥 Get all agents under this company admin
-        const agentUsers = await User.find(
-            { createdByWhichCompanyAdmin: companyAdminId, role: "user" },
-            { _id: 1 }
-        );
-
-        const agentIds = agentUsers.map(a => a._id);
-
-        // 🔥 Include company admin also
-        const ownerIds = [companyAdminObjectId, ...agentIds];
+        let ownerIds;
+        if (user.role === "superadmin") {
+            // Superadmin: include ALL company admins + ALL agents so contacts/leads
+            // created by any company are found during name lookup.
+            // Company admin path below is completely unchanged.
+            const allCompanyAdmins = await User.find({ role: "companyAdmin" }, { _id: 1 });
+            const allAgents        = await User.find({ role: "user" },         { _id: 1 });
+            ownerIds = [
+                companyAdminObjectId,
+                ...allCompanyAdmins.map(u => u._id),
+                ...allAgents.map(u => u._id),
+            ];
+        } else {
+            // Original logic — untouched for companyAdmin and agent roles
+            const agentUsers = await User.find(
+                { createdByWhichCompanyAdmin: companyAdminId, role: "user" },
+                { _id: 1 }
+            );
+            ownerIds = [companyAdminObjectId, ...agentUsers.map(a => a._id)];
+        }
 
         const now = new Date();
         const before24Hours = new Date(now.getTime() - 24 * 60 * 60 * 1000);
@@ -4043,7 +4117,7 @@ exports.getWhatsappConversations = async (req, res) => {
                             ]
                         }
                     },
-                    lastMessageTime: { $last: "$sortTime" },
+                    lastMessageTime: { $max: "$sortTime" },
                     lastMessage: { $last: "$$ROOT" },
                     lastIncomingTime: {
                         $max: {
@@ -4387,6 +4461,37 @@ exports.getWhatsappConversations = async (req, res) => {
         const result = await WhatsAppMessage.aggregate(aggregationPipeline);
         const conversations = result[0].data;
         const totalCount = result[0].metadata[0]?.total || 0;
+
+        /* -------------------------------------------------- */
+        /* STEP (superadmin only): fill missing names via     */
+        /* telephone field — phonenumbers[] lookup above      */
+        /* misses users who never completed OTP verification  */
+        /* -------------------------------------------------- */
+        if (user.role === "superadmin") {
+            const missingNames = conversations.filter(
+                c => !c.chatName || c.chatName === c.from
+            );
+            if (missingNames.length > 0) {
+                const digits = missingNames.map(c => c.from.replace(/\D/g, ""));
+                const usersWithTelephone = await User.find(
+                    { telephone: { $in: digits } },
+                    { firstname: 1, lastname: 1, telephone: 1 }
+                ).lean();
+                const telMap = {};
+                usersWithTelephone.forEach(u => {
+                    if (u.telephone) {
+                        const d = u.telephone.replace(/\D/g, "");
+                        const name = `${u.firstname || ""} ${u.lastname || ""}`.trim();
+                        if (name) telMap[d] = name;
+                    }
+                });
+                conversations.forEach(c => {
+                    if ((!c.chatName || c.chatName === c.from) && telMap[c.from.replace(/\D/g, "")]) {
+                        c.chatName = telMap[c.from.replace(/\D/g, "")];
+                    }
+                });
+            }
+        }
 
         /* -------------------------------------------------- */
         /* STEP: Compute real unreadCount per conversation    */

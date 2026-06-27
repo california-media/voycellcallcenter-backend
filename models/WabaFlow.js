@@ -12,7 +12,7 @@ const nodeSchema = new mongoose.Schema({
       "addToGroup", "removeFromGroup", "updateContact",
       "sendEmail", "webhook",
       "jump", "condition", "abSplit", "setVariable",
-      "csat", "locationRequest", "drip",
+      "csat", "locationRequest", "drip", "template",
     ],
     required: true,
   },

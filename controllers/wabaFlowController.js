@@ -15,8 +15,15 @@ const getCompanyAdminId = async (userId) => {
 exports.list = async (req, res) => {
   try {
     const companyAdmin = await getCompanyAdminId(req.user._id);
-    const flows = await WabaFlow.find({ companyAdmin }).select("-nodes -edges").sort({ createdAt: -1 });
-    res.json({ success: true, data: flows });
+    const flows = await WabaFlow.find({ companyAdmin }).select("-edges").sort({ createdAt: -1 });
+    const data = flows.map((f) => {
+      const obj = f.toObject();
+      const triggerNode = obj.nodes?.find((n) => n.type === "trigger");
+      obj.triggerType = triggerNode?.data?.triggerType || null;
+      delete obj.nodes;
+      return obj;
+    });
+    res.json({ success: true, data });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
   }
@@ -127,6 +134,81 @@ exports.manualTrigger = async (req, res) => {
     const session = await startFlowSession(flow, companyAdmin, phone);
 
     res.json({ success: true, message: "Flow started", session });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+// GET /api/waba/automation/flows/:id/export
+exports.exportFlow = async (req, res) => {
+  try {
+    const companyAdmin = await getCompanyAdminId(req.user._id);
+    const flow = await WabaFlow.findOne({ _id: req.params.id, companyAdmin });
+    if (!flow) return res.status(404).json({ success: false, message: "Not found" });
+
+    const exportData = {
+      _voycellExportVersion: 1,
+      name: flow.name,
+      description: flow.description || "",
+      cancelKeyword: flow.cancelKeyword || "",
+      cancelReply: flow.cancelReply || "",
+      nodes: flow.nodes || [],
+      edges: flow.edges || [],
+    };
+
+    res.setHeader("Content-Type", "application/json");
+    res.setHeader("Content-Disposition", `attachment; filename="${flow.name.replace(/[^a-z0-9]/gi, "_")}_automation.json"`);
+    res.send(JSON.stringify(exportData, null, 2));
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+// POST /api/waba/automation/flows/import
+exports.importFlow = async (req, res) => {
+  try {
+    const companyAdmin = await getCompanyAdminId(req.user._id);
+    const { name, description, cancelKeyword, cancelReply, nodes, edges } = req.body;
+
+    if (!nodes || !Array.isArray(nodes)) {
+      return res.status(400).json({ success: false, message: "Invalid export file — missing nodes" });
+    }
+
+    const flow = await WabaFlow.create({
+      companyAdmin,
+      name: `${name || "Imported Flow"} (Imported)`,
+      description: description || "",
+      cancelKeyword: cancelKeyword || "",
+      cancelReply: cancelReply || "",
+      nodes,
+      edges: edges || [],
+    });
+
+    res.status(201).json({ success: true, data: flow });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+// POST /api/waba/automation/flows/:id/duplicate
+exports.duplicateFlow = async (req, res) => {
+  try {
+    const companyAdmin = await getCompanyAdminId(req.user._id);
+    const source = await WabaFlow.findOne({ _id: req.params.id, companyAdmin });
+    if (!source) return res.status(404).json({ success: false, message: "Not found" });
+
+    const flow = await WabaFlow.create({
+      companyAdmin,
+      name: `Copy of ${source.name}`,
+      description: source.description || "",
+      cancelKeyword: source.cancelKeyword || "",
+      cancelReply: source.cancelReply || "",
+      nodes: source.nodes || [],
+      edges: source.edges || [],
+      isActive: false,
+    });
+
+    res.status(201).json({ success: true, data: flow });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
   }

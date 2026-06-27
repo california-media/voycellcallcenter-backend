@@ -307,6 +307,7 @@ function buildFlowMessagePayload(nodeData, flowToken) {
 module.exports = {
   buildFlowJson,
   buildFlowMessagePayload,
+  sanitizeFlowId,
   createMetaFlow,
   uploadFlowJson,
   updateMetaFlowMeta,

@@ -82,4 +82,67 @@ async function findCallRateByLPM(destinationNumber) {
   };
 }
 
-module.exports = { findCallRateByLPM, normalizeDigits };
+/**
+ * Bulk LPM lookup for an array of destination numbers.
+ * Executes ONE CallRate query + ONE CallRateConfig query regardless of input size.
+ *
+ * @param {string[]} numbers  Raw destination numbers (digits, +, spaces, dashes)
+ * @returns {Promise<Object>} Map of number string → { country, prefix, standardRate, customerRate }
+ *                            Numbers with no matching rate are omitted.
+ */
+async function findCallRatesBulk(numbers) {
+  if (!numbers?.length) return {};
+
+  const allCandidates = new Set();
+  const normalizedMap = new Map();
+
+  for (const num of numbers) {
+    const normalized = normalizeDigits(String(num));
+    if (!normalized) continue;
+    normalizedMap.set(String(num), normalized);
+    const maxLen = Math.min(normalized.length, 15);
+    for (let len = 1; len <= maxLen; len++) {
+      const pfx = normalized.substring(0, len);
+      allCandidates.add(pfx);
+      allCandidates.add("+" + pfx);
+    }
+  }
+
+  if (!allCandidates.size) return {};
+
+  const [hits, config] = await Promise.all([
+    CallRate.find({ prefix: { $in: [...allCandidates] } }).lean(),
+    CallRateConfig.findOne({ key: "global" }).lean(),
+  ]);
+
+  const commission = config?.commission ?? 0;
+  const result = {};
+
+  for (const [num, normalized] of normalizedMap) {
+    let best    = null;
+    let bestLen = -1;
+
+    for (const rate of hits) {
+      const pfxDigits = normalizeDigits(rate.prefix);
+      if (!pfxDigits) continue;
+      if (normalized.startsWith(pfxDigits) && pfxDigits.length > bestLen) {
+        bestLen = pfxDigits.length;
+        best    = rate;
+      }
+    }
+
+    if (best) {
+      const customerRate = Number((best.standardRate * (1 + commission / 100)).toFixed(6));
+      result[num] = {
+        country:      best.country,
+        prefix:       best.prefix,
+        standardRate: best.standardRate,
+        customerRate,
+      };
+    }
+  }
+
+  return result;
+}
+
+module.exports = { findCallRateByLPM, findCallRatesBulk, normalizeDigits };

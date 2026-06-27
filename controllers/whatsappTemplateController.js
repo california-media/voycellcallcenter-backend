@@ -850,66 +850,65 @@ exports.getWabaTemplates = async (req, res) => {
     if (!wabaId || !accessToken)
       return res.status(400).json({ message: "Missing WABA credentials" });
 
-    // Step 1: Fetch templates from Meta API
-    const url = `${META_GRAPH_URL}/${wabaId}/message_templates?limit=100`;
+    // Throttle Meta API sync to once per 5 minutes (bypass with forceSync)
+    const forceSync = req.body.forceSync === true;
+    const FIVE_MIN = 5 * 60 * 1000;
+    const lastSync = user.whatsappWaba.lastTemplateSyncAt;
+    const needsSync = forceSync || !lastSync || (Date.now() - new Date(lastSync).getTime()) > FIVE_MIN;
 
-    const response = await axios.get(url, {
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        "Content-Type": "application/json",
-      },
-    });
+    if (needsSync) {
+      // Step 1: Fetch templates from Meta API
+      const url = `${META_GRAPH_URL}/${wabaId}/message_templates?limit=100`;
 
-    const metaTemplates = response.data.data;
-
-    const syncedTemplates = [];
-    for (const t of metaTemplates) {
-      const existingTemplate = await WabaTemplate.findOne({
-        metaTemplateId: t.id,
+      const response = await axios.get(url, {
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          "Content-Type": "application/json",
+        },
       });
 
-      // let mergedComponents;
+      const metaTemplates = response.data.data;
 
-      // if (existingTemplate) {
-      //   mergedComponents = mergeComponents(
-      //     t.components,
-      //     existingTemplate.components
-      //   );
-      // } else {
-      //   mergedComponents = t.components;
-      // }
+      for (const t of metaTemplates) {
+        const existingTemplate = await WabaTemplate.findOne({
+          metaTemplateId: t.id,
+        });
 
-      let updatedComponents;
+        let updatedComponents;
 
-      if (existingTemplate) {
-        updatedComponents = syncComponentTextOnly(
-          t.components,
-          existingTemplate.components
+        if (existingTemplate) {
+          updatedComponents = syncComponentTextOnly(
+            t.components,
+            existingTemplate.components
+          );
+        } else {
+          updatedComponents = t.components.map((c) => ({
+            type: c.type,
+            text: c.text || "",
+          }));
+        }
+
+        await WabaTemplate.findOneAndUpdate(
+          { metaTemplateId: t.id },
+          {
+            user: userId,
+            wabaId,
+            name: t.name,
+            category: t.category,
+            language: t.language,
+            components: updatedComponents,
+            status: t.status,
+            syncedAt: new Date(),
+          },
+          { upsert: true, new: true, timestamps: false }
         );
-      } else {
-        // 🆕 New template → store ONLY text
-        updatedComponents = t.components.map((c) => ({
-          type: c.type,
-          text: c.text || "",
-        }));
       }
 
-      const updated = await WabaTemplate.findOneAndUpdate(
-        { metaTemplateId: t.id },
-        {
-          user: userId,
-          wabaId,
-          name: t.name,
-          category: t.category,
-          language: t.language,
-          components: updatedComponents,
-          status: t.status,
-          syncedAt: new Date(),
-        },
-        { upsert: true, new: true, timestamps: false }
+      // Update last sync timestamp
+      await User.updateOne(
+        { _id: userId },
+        { "whatsappWaba.lastTemplateSyncAt": new Date() }
       );
-
-      syncedTemplates.push(updated);
     }
 
     // Build search filter

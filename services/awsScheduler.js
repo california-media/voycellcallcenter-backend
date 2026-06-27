@@ -152,7 +152,7 @@ const ensureWabaSessionTimeoutSchedule = async () => {
 
 // ── Drip node schedules ───────────────────────────────────────────────────────
 
-const createDripSchedule = async ({ scheduleName, scheduleTime, sessionId, nodeId }) => {
+const createDripSchedule = async ({ scheduleName, scheduleTime, sessionId, nodeId, eventType = "WABA_DRIP_EXECUTE" }) => {
   const command = new CreateScheduleCommand({
     Name:                 scheduleName,
     GroupName:            "default",
@@ -162,11 +162,11 @@ const createDripSchedule = async ({ scheduleName, scheduleTime, sessionId, nodeI
     Target: {
       Arn:    process.env.SCHEDULE_LAMBDA_ARN,
       RoleArn: process.env.SCHEDULER_ROLE_ARN,
-      Input:  JSON.stringify({ type: "WABA_DRIP_EXECUTE", sessionId, nodeId }),
+      Input:  JSON.stringify({ type: eventType, sessionId, nodeId }),
     },
   });
   await client.send(command);
-  console.log(`[Drip] Schedule created: ${scheduleName} at ${scheduleTime}`);
+  console.log(`[Drip] Schedule created: ${scheduleName} at ${scheduleTime} type=${eventType}`);
 };
 
 const deleteDripSchedule = async (scheduleName) => {

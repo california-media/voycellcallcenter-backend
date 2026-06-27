@@ -244,5 +244,10 @@ const contactSchema = new Schema(
   { timestamps: true }
 );
 
+contactSchema.index({ createdBy: 1, createdAt: -1 });
+contactSchema.index({ createdBy: 1, status: 1 });
+contactSchema.index({ assignedTo: 1 });
+contactSchema.index({ status: 1 });
+
 const Contact = model("Contact", contactSchema);
 module.exports = Contact;

@@ -242,5 +242,10 @@ const leadSchema = new Schema(
   { timestamps: true }
 );
 
+leadSchema.index({ createdBy: 1, createdAt: -1 });
+leadSchema.index({ createdBy: 1, status: 1 });
+leadSchema.index({ assignedTo: 1 });
+leadSchema.index({ status: 1 });
+
 const Lead = model("Lead", leadSchema);
 module.exports = Lead;

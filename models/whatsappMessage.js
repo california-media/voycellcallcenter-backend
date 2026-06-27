@@ -125,6 +125,11 @@ const whatsappMessageSchema = new mongoose.Schema(
       // interactive outgoing (automation-sent buttons/list)
       interactive: mongoose.Schema.Types.Mixed,
 
+      // WhatsApp Flow form submission (nfm_reply)
+      flowResponseData: mongoose.Schema.Types.Mixed,
+      flowToken: String,
+      flowName: String,
+
       // button (template quick reply tap — Meta type: "button")
       buttonText: String,
       buttonPayload: String,

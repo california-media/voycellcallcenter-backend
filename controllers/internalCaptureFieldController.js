@@ -22,17 +22,26 @@ exports.captureField = async (req, res) => {
       return res.status(404).json({ status: "error", message: "Contact not found." });
     }
 
+    const companyAdminId = record.createdBy;
+
     // ── email ──
     if (field === "email") {
       const trimmed = (value || "").trim().toLowerCase();
       if (!trimmed || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed)) {
         return res.status(400).json({ status: "error", message: "Please send a valid email address." });
       }
-      const exists = (record.emailAddresses || []).some(
-        (e) => e.toLowerCase() === trimmed
-      );
-      if (exists) {
-        return res.status(409).json({ status: "error", message: "This email address is already saved for this contact." });
+      // Same-contact: already saved → no-op success
+      const selfExists = (record.emailAddresses || []).some((e) => e.toLowerCase() === trimmed);
+      if (selfExists) {
+        return res.json({ status: "success", message: "Email already saved." });
+      }
+      // Cross-contact uniqueness — check both Contact and Lead
+      const [crossContact, crossLead] = await Promise.all([
+        Contact.findOne({ _id: { $ne: contact_id }, createdBy: companyAdminId, emailAddresses: trimmed }).select("_id").lean(),
+        Lead.findOne({ _id: { $ne: contact_id }, createdBy: companyAdminId, emailAddresses: trimmed }).select("_id").lean(),
+      ]);
+      if (crossContact || crossLead) {
+        return res.status(409).json({ status: "error", message: "This email address is already linked to another contact." });
       }
       await Model.updateOne({ _id: contact_id }, { $addToSet: { emailAddresses: trimmed } });
       return res.json({ status: "success", message: "Email saved." });
@@ -44,9 +53,19 @@ exports.captureField = async (req, res) => {
       if (!digits) {
         return res.status(400).json({ status: "error", message: "Please send a valid phone number." });
       }
-      const exists = (record.phoneNumbers || []).some((p) => p.number === digits);
-      if (exists) {
-        return res.status(409).json({ status: "error", message: "This phone number is already saved for this contact." });
+      // Same-contact: already saved → no-op success
+      const selfExists = (record.phoneNumbers || []).some((p) => p.number === digits || p.number?.replace(/\D/g, "") === digits);
+      if (selfExists) {
+        return res.json({ status: "success", message: "Phone already saved." });
+      }
+      // Cross-contact uniqueness — check both Contact and Lead (match last 8 digits for flexibility)
+      const tail = digits.slice(-8);
+      const [crossContact, crossLead] = await Promise.all([
+        Contact.findOne({ _id: { $ne: contact_id }, createdBy: companyAdminId, "phoneNumbers.number": { $regex: tail } }).select("_id").lean(),
+        Lead.findOne({ _id: { $ne: contact_id }, createdBy: companyAdminId, "phoneNumbers.number": { $regex: tail } }).select("_id").lean(),
+      ]);
+      if (crossContact || crossLead) {
+        return res.status(409).json({ status: "error", message: "This phone number is already linked to another contact." });
       }
       await Model.updateOne({ _id: contact_id }, { $push: { phoneNumbers: { number: digits } } });
       return res.json({ status: "success", message: "Phone saved." });
@@ -91,6 +110,7 @@ exports.captureField = async (req, res) => {
 
     // ── simple scalar fields ──
     const ALLOWED_FIELDS = ["firstname", "lastname", "company", "designation", "website", "linkedin", "instagram", "telegram", "twitter", "facebook", "country"];
+    console.log(`[captureField][DEBUG] scalar field="${field}" value="${value}" allowed=${ALLOWED_FIELDS.includes(field)} contact_id=${contact_id} category=${category}`);
     if (!ALLOWED_FIELDS.includes(field)) {
       return res.status(400).json({ status: "error", message: `Field "${field}" is not supported.` });
     }
@@ -114,7 +134,9 @@ exports.captureField = async (req, res) => {
         console.warn("[captureField] invalid validationPattern:", validationPattern);
       }
     }
+    console.log(`[captureField][DEBUG] running $set { ${field}: "${trimmed}" } on contact_id=${contact_id}`);
     await Model.updateOne({ _id: contact_id }, { $set: { [field]: trimmed } });
+    console.log(`[captureField][DEBUG] $set done — field="${field}" saved`);
     return res.json({ status: "success", message: `${field} saved.` });
 
   } catch (err) {
