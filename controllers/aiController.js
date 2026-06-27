@@ -45,6 +45,14 @@ Return a JSON object with EXACTLY this structure (raw JSON only, no markdown wra
   "actionItems": ["<follow-up action 1>", "<follow-up action 2>"]
 }`;
 
+function getAudioMimeType(filename) {
+  const ext = (filename || "").split(".").pop().toLowerCase();
+  return { gsm: "audio/gsm", mp3: "audio/mpeg", ogg: "audio/ogg" }[ext] || "audio/wav";
+}
+
+const getGeminiModel = () =>
+  new GoogleGenerativeAI(process.env.GEMINI_API_KEY).getGenerativeModel({ model: "gemini-2.5-flash" });
+
 async function downloadRecordingBuffer(agentUserId, recordFile) {
   const user = await User.findById(agentUserId).select("PBXDetails");
   if (!user?.PBXDetails?.assignedDeviceId) throw new Error("Agent has no assigned PBX device");
@@ -87,15 +95,15 @@ async function analyzeCall(callHistoryId, companyId) {
     if (!callHistory?.record_file) throw new Error("No recording file for this call");
 
     const audioBuffer = await downloadRecordingBuffer(callHistory.userId, callHistory.record_file);
+    const mimeType = getAudioMimeType(callHistory.record_file);
 
-    const model = new GoogleGenerativeAI(process.env.GEMINI_API_KEY)
-      .getGenerativeModel({ model: "gemini-2.5-flash" });
+    const model = getGeminiModel();
 
     const result = await model.generateContent({
       contents: [{
         role: "user",
         parts: [
-          { inlineData: { data: audioBuffer.toString("base64"), mimeType: "audio/wav" } },
+          { inlineData: { data: audioBuffer.toString("base64"), mimeType } },
           { text: ANALYSIS_PROMPT },
         ],
       }],
