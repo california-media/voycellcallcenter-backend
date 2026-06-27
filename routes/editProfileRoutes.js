@@ -121,11 +121,13 @@ router.patch("/did-labels", checkAccountStatus, async (req, res) => {
 
 router.patch("/ai-settings", checkAccountStatus, async (req, res) => {
   try {
-    const { autoTranscribeEnabled } = req.body;
+    const { autoTranscribeEnabled, userId } = req.body;
     if (typeof autoTranscribeEnabled !== "boolean") {
       return res.status(400).json({ status: "error", message: "autoTranscribeEnabled must be a boolean" });
     }
-    await User.findByIdAndUpdate(req.user._id, { autoTranscribeEnabled });
+    // SuperAdmin can pass userId to update another company's setting
+    const targetId = (req.user.role === "superadmin" && userId) ? userId : req.user._id;
+    await User.findByIdAndUpdate(targetId, { autoTranscribeEnabled });
     res.json({ status: "success", autoTranscribeEnabled });
   } catch (err) {
     res.status(500).json({ status: "error", message: err.message });
