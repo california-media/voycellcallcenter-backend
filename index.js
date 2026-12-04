@@ -42,6 +42,7 @@ const callmeServeRoute = require("./routes/callmeServeRoute");
 const getExtensionCallHistory = require("./routes/getYeasterCallHistoryRoutes");
 // const getYeasterValidAccessTokenRoutes = require("./routes/getValidAccessTokenRoutes");
 const editProfileRoutes = require("./routes/editProfileRoutes");
+const companyLogoRoutes = require("./routes/companyLogoRoutes");
 const getUserRoutes = require("./routes/getUserRoutes");
 const emailPasswordResetRoutes = require("./routes/emailPasswordResetRoutes");
 const addEditContactLeadsRoutes = require("./routes/addEditContact&LeadsRoutes");
@@ -85,6 +86,7 @@ const numberInventoryRoutes   = require("./routes/numberInventoryRoutes");
 const numberCartRoutes         = require("./routes/numberCartRoutes");
 const callRateRoutes           = require("./routes/callRateRoutes");
 const powerDialerRoutes        = require("./routes/powerDialerRoutes");
+const agentStatusRoutes        = require("./routes/agentStatusRoutes");
 const systemEmailRoutes        = require("./routes/admin/systemEmailRoutes");
 const activationEmailConfigRoutes = require("./routes/admin/activationEmailConfigRoutes");
 
@@ -132,6 +134,14 @@ app.use(express.urlencoded({ limit: "50mb", extended: true }));
 app.use(apiLoggerMiddleware);
 
 app.use(express.static(path.resolve("./public")));
+
+// Public config endpoint — exposes only safe/public values to the frontend
+app.get("/config", (req, res) => {
+  res.json({
+    stripePublishableKey: process.env.REACT_APP_STRIPE_PUBLISHABLE_KEY,
+  });
+});
+
 app.use("/user", userRoutes);
 app.use("/auth", authUnlockRoutes); // account unlock via magic link (no auth — token is the auth)
 // app.use("/api-docs", swaggerUi.serve, swaggerUi.setup(swaggerDocs));
@@ -160,6 +170,7 @@ app.use(
   upload.single("profileImage"),
   editProfileRoutes
 );
+app.use("/companyLogo", checkForAuthentication(), companyLogoRoutes);
 app.use("/sendEmail", checkForAuthentication(), sendEmail);
 app.use("/api/meta", metaRoutes);
 app.use("/getUser", checkForAuthentication(), getUserRoutes);
@@ -387,6 +398,23 @@ app.post("/cron/activation-reminders", async (req, res) => {
   }
 });
 
+// Phone-number monthly renewal. Normally driven by one-time EventBridge schedules per number.
+// This endpoint runs ALL companies once by hand — run it once right after deploy so every
+// existing number gets its record + schedule. Requires CRON_SECRET.
+app.post("/cron/number-renewals", async (req, res) => {
+  const secret = req.headers["x-cron-secret"];
+  if (!process.env.CRON_SECRET || secret !== process.env.CRON_SECRET) {
+    return res.status(401).json({ success: false, message: "Unauthorized" });
+  }
+  try {
+    const { runNumberRenewalJob } = require("./services/numberRenewalService");
+    const result = await runNumberRenewalJob();
+    return res.json({ success: true, ...result });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: err.message });
+  }
+});
+
 // Automated backup trigger — called by external cron (cron-job.org every 2h).
 // Protected by BACKUP_CRON_SECRET header instead of JWT.
 app.post("/cron/backup", (req, res, next) => {
@@ -438,6 +466,7 @@ app.use(
 
 // Power Dialer — lists, campaigns, sessions, live monitoring
 app.use("/api/power-dialer", checkForAuthentication(), powerDialerRoutes);
+app.use("/api/agent-status", checkForAuthentication(), agentStatusRoutes);
 
 app.use(
   "/notifications",
@@ -503,6 +532,7 @@ const http = require("http");
       ensureWabaSessionTimeoutSchedule().catch((e) =>
         console.error("[startup] ensureWabaSessionTimeoutSchedule failed:", e.message)
       );
+      // Phone-number renewals use one-time schedules per number (no recurring job)
     }
   } catch (err) {
     console.error("Startup Error:", err);
@@ -653,6 +683,18 @@ module.exports.handler = async (event, context) => {
       await executeDelayNode(event.sessionId, event.nodeId);
       console.log(`[EventBridge] WABA_DELAY_EXECUTE completed session=${event.sessionId} node=${event.nodeId}`);
       return { statusCode: 200, body: JSON.stringify({ success: true }) };
+    }
+
+    /* ================================
+       5c️⃣ PHONE NUMBER MONTHLY RENEWAL (one-time schedule per number)
+    ================================= */
+    if (event?.type === "NUMBER_RENEWAL") {
+      const { runNumberRenewalJob, runCompanyRenewals } = require("./services/numberRenewalService");
+      const result = event.companyAdminId
+        ? await runCompanyRenewals(event.companyAdminId)
+        : await runNumberRenewalJob();
+      console.log("[EventBridge] NUMBER_RENEWAL completed:", JSON.stringify(result));
+      return { statusCode: 200, body: JSON.stringify({ success: true, ...result }) };
     }
 
     /* ================================

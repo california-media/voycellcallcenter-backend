@@ -7,6 +7,7 @@ const { GoogleGenerativeAI } = require("@google/generative-ai");
 const CallAnalysis = require("../models/CallAnalysis");
 const CallHistory = require("../models/CallHistory");
 const User = require("../models/userModel");
+const YeastarToken = require("../models/YeastarToken");
 const { getDeviceToken } = require("../services/yeastarTokenService");
 
 const ANALYSIS_PROMPT = `You are a professional call center quality analyst. Analyze the provided phone call audio recording.
@@ -51,14 +52,31 @@ function getAudioMimeType(filename) {
 }
 
 const getGeminiModel = () =>
-  new GoogleGenerativeAI(process.env.GEMINI_API_KEY).getGenerativeModel({ model: "gemini-2.5-flash" });
+  new GoogleGenerativeAI(process.env.GEMINI_API_KEY).getGenerativeModel({ model: "gemini-2.5-flash-lite" });
 
-async function downloadRecordingBuffer(agentUserId, recordFile) {
-  const user = await User.findById(agentUserId).select("PBXDetails");
-  if (!user?.PBXDetails?.assignedDeviceId) throw new Error("Agent has no assigned PBX device");
+// callDeviceId: the device the call was recorded on (CallHistory.deviceId; null on old records)
+async function downloadRecordingBuffer(agentUserId, extensionNumber, recordFile, callDeviceId = null) {
+  const user = await User.findById(agentUserId).select("PBXDetails assignedExtensions");
+  if (!user) throw new Error("Agent user not found");
 
-  const { assignedDeviceId, PBX_BASE_URL } = user.PBXDetails;
+  // The call record's own device wins (the extension may have moved since);
+  // otherwise match the call's extension to the right device
+  const extEntry = (user.assignedExtensions || []).find(
+    (e) => e.extensionNumber === String(extensionNumber) && e.assignedDeviceId
+  );
+  const assignedDeviceId = callDeviceId || extEntry?.assignedDeviceId || user.PBXDetails?.assignedDeviceId;
+  if (!assignedDeviceId) throw new Error("No PBX device found for this call");
+
   const token = await getDeviceToken(assignedDeviceId, "pbx");
+
+  // Get baseUrl from extension entry, fallback to YeastarToken collection
+  // (with the record's device, always that device's own base URL from YeastarToken)
+  let PBX_BASE_URL = callDeviceId ? null : (extEntry?.PBX_BASE_URL || user.PBXDetails?.PBX_BASE_URL || null);
+  if (!PBX_BASE_URL) {
+    const tokenDoc = await YeastarToken.findOne({ deviceId: assignedDeviceId }).select("base_url").lean();
+    PBX_BASE_URL = tokenDoc?.base_url || null;
+  }
+  if (!PBX_BASE_URL) throw new Error("No PBX base URL found for this device");
 
   const step1 = await axios.get(
     `${PBX_BASE_URL}/recording/download?access_token=${token}&file=${encodeURIComponent(recordFile)}`
@@ -82,35 +100,64 @@ async function downloadRecordingBuffer(agentUserId, recordFile) {
 const MAX_INLINE_BYTES = 18 * 1024 * 1024; // 18 MB — Gemini inline limit is 20 MB decoded
 
 async function analyzeCall(callHistoryId, companyId) {
+  console.log(`[AI:analyzeCall] START callHistoryId=${callHistoryId}`);
+
+  // Guard: skip if already running or completed — prevents duplicate Gemini calls on double-click
+  const existing = await CallAnalysis.findOne({ callHistoryId });
+  if (existing?.status === "processing") {
+    console.log(`[AI:analyzeCall] SKIP — already processing callHistoryId=${callHistoryId}`);
+    return existing;
+  }
+  if (existing?.status === "completed") {
+    console.log(`[AI:analyzeCall] SKIP — already completed callHistoryId=${callHistoryId}`);
+    return existing;
+  }
+
   const analysis = await CallAnalysis.findOneAndUpdate(
     { callHistoryId },
-    { $set: { status: "processing", companyId, error: null }, $setOnInsert: { callHistoryId, companyId } },
+    { $set: { status: "processing", error: null }, $setOnInsert: { callHistoryId, companyId } },
     { upsert: true, new: true }
   );
 
   try {
     const callHistory = await CallHistory.findById(callHistoryId);
+    console.log(`[AI:analyzeCall] callHistory found=${!!callHistory} record_file="${callHistory?.record_file}" userId=${callHistory?.userId}`);
     if (!callHistory?.record_file) throw new Error("No recording file for this call");
 
-    const audioBuffer = await downloadRecordingBuffer(callHistory.userId, callHistory.record_file);
+    console.log(`[AI:analyzeCall] downloading recording extensionNumber=${callHistory.extensionNumber}`);
+    const audioBuffer = await downloadRecordingBuffer(callHistory.userId, callHistory.extensionNumber, callHistory.record_file, callHistory.deviceId);
+    console.log(`[AI:analyzeCall] audio downloaded size=${audioBuffer.length} bytes (${(audioBuffer.length/1024/1024).toFixed(2)} MB)`);
     if (audioBuffer.length > MAX_INLINE_BYTES) {
       throw new Error(`Recording too large for analysis (${Math.round(audioBuffer.length / 1024 / 1024)} MB, limit 18 MB)`);
     }
     const mimeType = getAudioMimeType(callHistory.record_file);
+    console.log(`[AI:analyzeCall] mimeType=${mimeType}`);
+
+    if (!process.env.GEMINI_API_KEY) {
+      throw new Error("GEMINI_API_KEY is not configured on this server");
+    }
 
     const model = getGeminiModel();
+    console.log(`[AI:analyzeCall] sending to Gemini...`);
 
-    const result = await model.generateContent({
-      contents: [{
-        role: "user",
-        parts: [
-          { inlineData: { data: audioBuffer.toString("base64"), mimeType } },
-          { text: ANALYSIS_PROMPT },
-        ],
-      }],
-      generationConfig: { responseMimeType: "application/json" },
-    });
+    const GEMINI_TIMEOUT_MS = 120_000; // 2 min — fail fast instead of hanging forever
+    const result = await Promise.race([
+      model.generateContent({
+        contents: [{
+          role: "user",
+          parts: [
+            { inlineData: { data: audioBuffer.toString("base64"), mimeType } },
+            { text: ANALYSIS_PROMPT },
+          ],
+        }],
+        generationConfig: { responseMimeType: "application/json" },
+      }),
+      new Promise((_, reject) =>
+        setTimeout(() => reject(new Error("Gemini API timeout after 2 minutes")), GEMINI_TIMEOUT_MS)
+      ),
+    ]);
 
+    console.log(`[AI:analyzeCall] Gemini responded, parsing JSON...`);
     const parsed = JSON.parse(result.response.text());
 
     Object.assign(analysis, {
@@ -128,9 +175,11 @@ async function analyzeCall(callHistoryId, companyId) {
       analyzedAt: new Date(),
       error: undefined,
     });
+    console.log(`[AI:analyzeCall] DONE status=completed summary="${parsed.summary?.slice(0,80)}..."`);
     await analysis.save();
     return analysis;
   } catch (err) {
+    console.error(`[AI:analyzeCall] FAILED callHistoryId=${callHistoryId} error="${err.message}"`);
     analysis.status = "failed";
     analysis.error = err.message;
     await analysis.save();
@@ -152,8 +201,9 @@ exports.analyzeCallHandler = async (req, res) => {
       return res.status(403).json({ status: "error", message: "Access denied" });
     }
 
+    console.log(`[AI] analyzeCallHandler triggered callHistoryId=${callHistoryId} companyId=${companyId}`);
     analyzeCall(callHistoryId, companyId).catch((err) =>
-      console.error("[AI] analyzeCall error:", err.message)
+      console.error("[AI] analyzeCall background error:", err.message)
     );
 
     res.json({ status: "success", message: "Analysis started" });
@@ -170,7 +220,7 @@ exports.getCallAnalysisHandler = async (req, res) => {
       ? { callHistoryId: req.params.callHistoryId }
       : { callHistoryId: req.params.callHistoryId, companyId };
     const analysis = await CallAnalysis.findOne(query);
-    if (!analysis) return res.status(404).json({ status: "error", message: "No analysis found" });
+    if (!analysis) return res.json({ status: "success", data: null });
     res.json({ status: "success", data: analysis });
   } catch (err) {
     res.status(500).json({ status: "error", message: err.message });
@@ -179,29 +229,37 @@ exports.getCallAnalysisHandler = async (req, res) => {
 
 exports.analyzeCall = analyzeCall;
 
-// In-memory per-call transcription overrides keyed by extensionNumber.
-// Each extension can only be on one call at a time, so this is safe without a DB.
+// In-memory per-call transcription overrides keyed by `device:ext`, i.e.
+// `${assignedDeviceId}:${extensionNumber}` (`:${extensionNumber}` when no device was sent).
+// The same extension number can exist on several devices, each with one call at a time,
+// so this is safe without a DB.
 // Entries: { action: 'analyze'|'skip', expiresAt: number }
 const transcriptionOverrides = new Map();
 
 // POST /ai/call-transcription-override
-// Body: { extensionNumber, action: 'analyze'|'skip' }
+// Body: { extensionNumber, assignedDeviceId?, action: 'analyze'|'skip' }
 exports.setCallTranscriptionOverrideHandler = (req, res) => {
-  const { extensionNumber, action } = req.body;
+  const { extensionNumber, action, assignedDeviceId } = req.body;
   if (!extensionNumber || !["analyze", "skip"].includes(action)) {
     return res.status(400).json({ status: "error", message: "extensionNumber and action ('analyze'|'skip') required" });
   }
-  transcriptionOverrides.set(String(extensionNumber), {
+  // Keyed by device + extension so the same extension number on another device is unaffected
+  transcriptionOverrides.set(`${assignedDeviceId || ""}:${extensionNumber}`, {
     action,
     expiresAt: Date.now() + 10 * 60 * 1000, // 10-minute TTL
   });
   res.json({ status: "success" });
 };
 
-// Called by CDR handler — checks and consumes a pending override for this extension
-exports.consumeTranscriptionOverride = (extensionNumber) => {
-  const key = String(extensionNumber);
-  const entry = transcriptionOverrides.get(key);
+// Called by CDR handler — checks and consumes a pending override for this `device:ext`,
+// falling back to a no-device `:ext` override
+exports.consumeTranscriptionOverride = (extensionNumber, deviceId) => {
+  let key = `${deviceId || ""}:${extensionNumber}`;
+  let entry = transcriptionOverrides.get(key);
+  if (!entry) {
+    key = `:${extensionNumber}`; // legacy/no-device override
+    entry = transcriptionOverrides.get(key);
+  }
   if (!entry) return null;
   transcriptionOverrides.delete(key);
   if (entry.expiresAt < Date.now()) return null;

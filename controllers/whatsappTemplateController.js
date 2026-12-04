@@ -605,34 +605,19 @@ exports.editTemplate = async (req, res) => {
       console.log("[editTemplate] Meta edit SUCCESS — response:", JSON.stringify(metaResponse.data));
 
     } catch (err) {
-      console.error("[editTemplate] Meta edit FAILED — error:", err.response?.data || err.message);
-      // -----------------------------------
-      // Recreate Template (Meta restriction)
-      // -----------------------------------
-      const newName = `${template.name}`;
-      console.log("[editTemplate] attempting Meta recreate for name:", newName);
+      const metaErr = err.response?.data?.error;
+      console.error("[editTemplate] Meta edit FAILED — error:", metaErr || err.message);
 
-      metaResponse = await axios.post(
-        `https://graph.facebook.com/v23.0/${wabaId}/message_templates`,
-        {
-          name: newName,
-          category: template.category,
-          language: template.language,
-          parameter_format: "NAMED",
-          components: metaComponents,
-        },
-        {
-          headers: {
-            Authorization: `Bearer ${accessToken}`,
-            "Content-Type": "application/json",
-          },
-        }
-      );
-
-      console.log("[editTemplate] Meta recreate SUCCESS — response:", JSON.stringify(metaResponse.data));
-      // Update metaTemplateId → new template
-      template.metaTemplateId = metaResponse.data.id;
-      template.name = newName;
+      // Surface Meta's human-readable error directly — don't attempt recreate
+      const userTitle = metaErr?.error_user_title || "";
+      const userMsg   = metaErr?.error_user_msg   || "";
+      const friendly  = [userTitle, userMsg].filter(Boolean).join(": ") || "Meta rejected the template edit.";
+      console.error(`[editTemplate] surfacing Meta error to client: "${friendly}"`);
+      return res.status(400).json({
+        success: false,
+        message: friendly,
+        metaError: metaErr || null,
+      });
     }
 
     // -----------------------------------
@@ -654,11 +639,13 @@ exports.editTemplate = async (req, res) => {
       data: template,
     });
   } catch (error) {
-    console.error("[editTemplate] OUTER ERROR:", error.response?.data || error.message, error.stack);
-    res.status(500).json({
+    const metaErr = error.response?.data?.error;
+    const userMsg = [metaErr?.error_user_title, metaErr?.error_user_msg].filter(Boolean).join(": ");
+    console.error("[editTemplate] OUTER ERROR:", metaErr || error.message, error.stack);
+    res.status(error.response?.status || 500).json({
       success: false,
-      message: "Failed to edit template",
-      error: error.response?.data || error.message,
+      message: userMsg || error.message || "Failed to edit template",
+      metaError: metaErr || null,
     });
   }
 };

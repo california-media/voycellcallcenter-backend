@@ -12,6 +12,7 @@ const liveCallBillingSchema = new mongoose.Schema(
     // Yeastar SDK callId from the browser — may differ from CDR id, used as best-effort match
     sdkCallId:      { type: String, default: null },
     endedAt:        { type: Date, default: null },
+    free:           { type: Boolean, default: false }, // number had "Charge for calls" off at call time
   },
   { timestamps: true }
 );

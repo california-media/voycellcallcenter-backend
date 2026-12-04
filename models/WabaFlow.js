@@ -10,7 +10,7 @@ const nodeSchema = new mongoose.Schema({
       "text", "media", "interactiveButtons", "interactiveList",
       "delay", "captureInput", "questionnaire", "waFlow",
       "addToGroup", "removeFromGroup", "updateContact",
-      "sendEmail", "webhook",
+      "sendEmail", "webhook", "scheduleMeeting",
       "jump", "condition", "abSplit", "setVariable",
       "csat", "locationRequest", "drip", "template",
     ],
@@ -50,11 +50,12 @@ const WabaFlowSchema = new mongoose.Schema({
   nodes:         { type: [nodeSchema], default: [] },
   edges:         { type: [edgeSchema], default: [] },
   isActive:       { type: Boolean, default: false },
-  cancelKeyword:  { type: String, default: "" },
-  cancelReply:    { type: String, default: "" },
-  timeoutHours:   { type: Number, default: 24 },
-  timeoutMinutes: { type: Number, default: 0 },
-  timeoutReply:   { type: String, default: "" },
+  cancelKeyword:    { type: String, default: "" },
+  cancelReply:      { type: String, default: "" },
+  timeoutHours:     { type: Number, default: 24 },
+  timeoutMinutes:   { type: Number, default: 0 },
+  timeoutReply:     { type: String, default: "" },
+  saveSummaryNote:  { type: Boolean, default: false },
 }, { timestamps: true });
 
 module.exports = mongoose.model("WabaFlow", WabaFlowSchema);

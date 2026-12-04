@@ -55,7 +55,7 @@ const disallowedEmailDomains = [
 ];
 
 const FRONTEND_URL = process.env.FRONTEND_URL || "http://localhost:3000";
-const BACKEND_URL  = process.env.BACKEND_URL  || `http://localhost:${process.env.PORT || 4004}`;
+const BACKEND_URL  = process.env.BACKEND_URL  || process.env.API_BASE_URL || `http://localhost:${process.env.PORT || 4004}`;
 const WEBSITE_URL  = process.env.WEBSITE_URL  || "https://voycell.com";
 
 // Requires: User and ReferralLog models in scope.
@@ -468,23 +468,7 @@ const signupWithEmail = async (req, res) => {
     // Send verification email
     await sendVerificationEmail(newUser.email, verificationLink);
 
-    // Fire-and-forget: trigger superAdmin's "newCompanyAdmin" automation flows
-    (async () => {
-      try {
-        const superAdmin = await User.findOne({ role: "superadmin" }).select("_id whatsappWaba").lean();
-        if (superAdmin?.whatsappWaba?.phoneNumberId && superAdmin?.whatsappWaba?.accessToken) {
-          const { checkNewRegistrationFlows } = require("../services/wabaFlowEngine");
-          const phone = newUser.telephone || newUser.phonenumbers?.[0]?.number;
-          await checkNewRegistrationFlows(superAdmin._id, {
-            phone,
-            firstname: newUser.firstname || "",
-            email:     newUser.email     || "",
-          });
-        }
-      } catch (e) {
-        console.error("[signup] newCompanyAdmin flow trigger failed:", e.message);
-      }
-    })();
+    // newCompanyAdmin automation fires after phone verification, not here
 
     return res.status(201).json({
       status: "success",
@@ -713,6 +697,20 @@ const verifyRealPhoneNumber = async (req, res) => {
     }
 
     await user.save();
+
+    // Fire newCompanyAdmin automation flows now that phone is verified
+    if (user.role === "companyAdmin") {
+      (async () => {
+        try {
+          const { checkNewRegistrationFlows } = require("../services/wabaFlowEngine");
+          const phone = `${sanitizedCountryCode}${sanitizedNumber}`;
+          console.log(`[verifyRealPhoneNumber] firing newCompanyAdmin flows phone=${phone} email=${user.email}`);
+          await checkNewRegistrationFlows({ phone, firstname: user.firstname || "", email: user.email || "" });
+        } catch (e) {
+          console.error("[verifyRealPhoneNumber] newCompanyAdmin flow trigger failed:", e.message);
+        }
+      })();
+    }
 
     return res.status(200).json({
       status: "success",

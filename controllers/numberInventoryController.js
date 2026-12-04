@@ -383,11 +383,13 @@ const purchaseNumber = async (req, res) => {
       userId: companyAdminId,
       type: "number_purchase",
       amount: ourPrice,
-      description: `DID number purchase: +${number}`,
+      description: `Number purchase: +${number}`,
       number: String(number),
       countryName: country || "",
       status: "completed",
     });
+
+    await require("../services/numberRenewalService").refreshCompanyRenewals(companyAdminId);
 
     const updated = await User.findById(companyAdminId).select("creditBalance");
 
@@ -479,11 +481,13 @@ const recordPurchase = async (req, res) => {
       userId:      companyAdminId,
       type:        "number_purchase",
       amount:      ourPrice,
-      description: `DID number purchase: +${number}`,
+      description: `Number purchase: +${number}`,
       number:      String(number),
       countryName: country || "",
       status:      "completed",
     });
+
+    await require("../services/numberRenewalService").refreshCompanyRenewals(companyAdminId);
 
     const updated = await User.findById(companyAdminId).select("creditBalance");
 

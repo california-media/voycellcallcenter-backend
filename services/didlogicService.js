@@ -67,6 +67,17 @@ async function getMasterDIDs() {
   return res.data;
 }
 
+// DELETE /v2/numbers/purchase — cancel (return) numbers on DIDLogic.
+// Query: repeated did_numbers[]. Returns: { dids: [{number}], warnings?: [{code, number?}] }
+async function releaseNumbers(didNumbers) {
+  const { apiToken } = await getSettings();
+  const res = await makeClient(apiToken).delete("/v2/numbers/purchase", {
+    params: { did_numbers: didNumbers },
+    paramsSerializer: { indexes: false }, // axios: false gives did_numbers[]=a&did_numbers[]=b
+  });
+  return res.data;
+}
+
 // ── v2 Numbers & Inventory ────────────────────────────────────────────────────
 
 // GET /v2/numbers/countries
@@ -293,7 +304,67 @@ async function downloadDocumentFile(id, role) {
   return { data: res.data, headers: res.headers };
 }
 
+// ── "Paid until" of numbers on the master account (v1 purchases, CSV) ─────────
+// GET /v1/purchases with Accept: text/csv adds a "Paid until" column (YYYY-MM-DD) that the
+// JSON format leaves out:
+//   Number,Channels,Country,Area,Check state,Codec,Free minutes,Activation,Monthly fee,Per minute,Paid until,Minutes,Destination
+//   48222630220,4,Poland,Warszawa,active,G711,0,4.0000,4.0000,0.0200,2026-11-13,00:00,...
+// Blocked / pending numbers have no date and are skipped.
+// Returns Map(digits → Date at 00:00 UTC of the paid-until day). Throws if DIDLogic can't be read.
+function splitCsvLine(line) {
+  const out = [];
+  let cur = "", q = false;
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i];
+    if (q) {
+      if (c === '"' && line[i + 1] === '"') { cur += '"'; i++; }
+      else if (c === '"') q = false;
+      else cur += c;
+    } else if (c === '"') q = true;
+    else if (c === ",") { out.push(cur); cur = ""; }
+    else cur += c;
+  }
+  out.push(cur);
+  return out.map((v) => v.trim());
+}
+
+function parsePaidUntilCsv(text, out = new Map()) {
+  const lines = String(text || "").split(/\r?\n/).filter((l) => l.trim());
+  if (!lines.length) return { out, rows: 0 };
+  const head = splitCsvLine(lines[0]).map((h) => h.toLowerCase());
+  const iNum = head.indexOf("number");
+  const iPaid = head.indexOf("paid until");
+  if (iNum < 0 || iPaid < 0) throw new Error(`DIDLogic purchases CSV: unexpected header "${lines[0].slice(0, 120)}"`);
+  for (const line of lines.slice(1)) {
+    const cols = splitCsvLine(line);
+    const num = String(cols[iNum] || "").replace(/\D/g, "");
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(cols[iPaid] || "");
+    if (!num || !m) continue;
+    out.set(num, new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]))));
+  }
+  return { out, rows: lines.length - 1 };
+}
+
+async function getPaidUntilDates() {
+  const { apiToken } = await getSettings();
+  if (!apiToken) throw new Error("DIDLogic API token not set");
+  const PER_PAGE = 1000;
+  const out = new Map();
+  for (let page = 1; page <= 50; page++) {
+    const res = await fetch(`${BASE}/v1/purchases?per_page=${PER_PAGE}&page=${page}`, {
+      headers: { Authorization: `Bearer ${apiToken}`, Accept: "text/csv" },
+      signal: AbortSignal.timeout(30000),
+    });
+    if (!res.ok) throw new Error(`DIDLogic purchases HTTP ${res.status}`);
+    const { rows } = parsePaidUntilCsv(await res.text(), out);
+    if (rows < PER_PAGE) break;
+  }
+  return out;
+}
+
 module.exports = {
+  getPaidUntilDates,
+  parsePaidUntilCsv,
   createIdentity,
   archiveIdentity,
   getSettings,
@@ -309,6 +380,7 @@ module.exports = {
   getNumbersByCity,
   searchNumbers,
   purchaseNumbers,
+  releaseNumbers,
   // KYC Documents
   listDocuments,
   uploadDocument,

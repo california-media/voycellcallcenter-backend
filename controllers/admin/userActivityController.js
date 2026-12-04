@@ -215,4 +215,25 @@ const getSessionPath = async (req, res) => {
   }
 };
 
-module.exports = { savePageView, getUserActivity, getUserActivityStats, getSessionPath };
+// GET /superAdmin/user-activity/users — distinct users who have activity records
+const getDistinctUsers = async (req, res) => {
+  try {
+    const users = await UserActivity.aggregate([
+      { $match: { userId: { $exists: true, $ne: null } } },
+      {
+        $group: {
+          _id: "$userId",
+          userName:  { $max: "$userName" },
+          userEmail: { $max: "$userEmail" },
+          userRole:  { $max: "$userRole" },
+        },
+      },
+      { $sort: { userName: 1 } },
+    ]);
+    res.json({ success: true, users });
+  } catch (err) {
+    res.status(500).json({ success: false, message: "Failed to fetch users" });
+  }
+};
+
+module.exports = { savePageView, getUserActivity, getUserActivityStats, getSessionPath, getDistinctUsers };

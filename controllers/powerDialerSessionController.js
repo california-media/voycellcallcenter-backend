@@ -145,6 +145,16 @@ const stopSession = async (req, res) => {
   }
 };
 
+// Pauses the agent's active session (used when the agent's status changes to break/lunch/offline).
+// Returns the session, or null if the agent has none.
+const pauseActiveSessionForAgent = async (agentId) => {
+  return PowerDialerSession.findOneAndUpdate(
+    { agent_id: agentId, status: "active" },
+    { $set: { status: "paused", last_updated: new Date() } },
+    { new: true }
+  );
+};
+
 // POST /api/power-dialer/sessions/:id/next
 // Body: { disposition, notes, contact_status }
 // Saves result for current contact, returns next contact (or done:true)
@@ -155,8 +165,9 @@ const nextContact = async (req, res) => {
     const session = await PowerDialerSession.findOne({
       _id: req.params.id,
       agent_id: req.user._id,
-      status: "active",
+      status: { $in: ["active", "paused"] },
     }).populate("campaign_id");
+    const wasPaused = session?.status === "paused";
 
     if (!session) return res.status(404).json({ status: "error", message: "Active session not found" });
 
@@ -218,7 +229,7 @@ const nextContact = async (req, res) => {
 
         return res.status(200).json({
           status: "success",
-          data: { session, contact: null, done: true },
+          data: { session, contact: null, done: true, paused: wasPaused },
         });
       }
 
@@ -228,7 +239,7 @@ const nextContact = async (req, res) => {
 
       return res.status(200).json({
         status: "success",
-        data: { session, contact: nextCon, done: false },
+        data: { session, contact: nextCon, done: false, paused: wasPaused },
       });
     }
 
@@ -298,4 +309,5 @@ module.exports = {
   startSession, getActiveSession,
   pauseSession, resumeSession, stopSession,
   nextContact, getLiveStats,
+  pauseActiveSessionForAgent,
 };

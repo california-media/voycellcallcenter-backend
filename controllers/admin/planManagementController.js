@@ -620,9 +620,10 @@ const assignPlanToUser = async (req, res) => {
       planId,
       billingPeriod,
       // payment fields (all optional)
-      paymentStatus,   // "full" | "partial" | "pending"
-      totalAmountCents, // plan price in cents (sent from frontend)
-      amountPaidCents,  // how much was actually paid
+      paymentStatus,       // "full" | "partial" | "pending"
+      totalAmountCents,    // plan price in cents (sent from frontend)
+      amountPaidCents,     // how much was actually paid (includes any credit deduction)
+      creditDeductedCents, // how much was covered by user's creditBalance
     } = req.body;
 
     if (!userId || !planId || !billingPeriod) {
@@ -647,7 +648,7 @@ const assignPlanToUser = async (req, res) => {
       { $set: { status: "cancelled", cancelledAt: now } }
     );
 
-    // Create new admin-assigned subscription (no Stripe IDs)
+    // Create new admin-assigned subscription (no Stripe subscription, but carry Stripe customer if exists)
     const sub = await Subscription.create({
       userId,
       planId,
@@ -655,40 +656,50 @@ const assignPlanToUser = async (req, res) => {
       status: "active",
       currentPeriodStart: now,
       currentPeriodEnd: periodEnd,
+      stripeCustomerId: user.stripeCustomerId || null,
     });
 
     // Update user's plan status
     user.planStatus = "active";
     user.currentSubscriptionId = sub._id;
+    // Auto-apply available credits toward any pending/partial amount
+    let paidCentsActual = paymentStatus === "full" ? totalAmountCents : (amountPaidCents || 0);
+    let creditDeductedActual = 0;
+    const userCreditCents = Math.round((user.creditBalance || 0) * 100);
+    const stillPendingCents = Math.max(0, (totalAmountCents || 0) - paidCentsActual);
+    const autoDeductCents = Math.min(userCreditCents, stillPendingCents);
+    if (autoDeductCents > 0) {
+      creditDeductedActual = autoDeductCents;
+      paidCentsActual += autoDeductCents;
+      user.creditBalance = Math.max(0, (user.creditBalance || 0) - autoDeductCents / 100);
+      console.log(`[assignPlanToUser] auto-deducted $${(autoDeductCents/100).toFixed(2)} credits — new balance=$${user.creditBalance}`);
+    }
     await user.save();
 
     // ── Create a manual Invoice record to track the payment ─────────────────
     if (paymentStatus && totalAmountCents != null) {
-      const paid = paymentStatus === "full"
-        ? totalAmountCents
-        : paymentStatus === "partial"
-          ? (amountPaidCents || 0)
-          : 0;
+      const paid = paidCentsActual;
+      const invoiceStatus = paid >= totalAmountCents ? "paid" : "open";
 
-      const invoiceStatus = paymentStatus === "full"
-        ? "paid"
-        : paymentStatus === "pending"
-          ? "open"
-          : "open"; // partial also stays "open" until fully paid
-
+      const manualInvoiceSeq = await Invoice.countDocuments({ stripeInvoiceId: /^manual_/ }) + 1;
+      const manualInvoiceNumber = `PLAN-${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, "0")}-${String(manualInvoiceSeq).padStart(4, "0")}`;
       await Invoice.create({
         userId,
         subscriptionId: sub._id,
         planId,
         stripeInvoiceId: `manual_${Date.now()}_${userId}`, // synthetic unique ID
+        stripeCustomerId: user.stripeCustomerId || null,
+        invoiceNumber: manualInvoiceNumber,
         amount: totalAmountCents,
         amountPaid: paid,
         planAmount: totalAmountCents,
+        creditDeductedCents: creditDeductedActual,
         currency: "usd",
         status: invoiceStatus,
         billingPeriodStart: now,
         billingPeriodEnd: periodEnd,
         stripeCreatedAt: now,
+        invoiceType: `${plan.name} Subscription`,
       });
     }
 

@@ -5,6 +5,7 @@ const User = require("../models/userModel");
 const Lead = require("../models/leadModel");
 const Contact = require("../models/contactModel");
 const mongoose = require("mongoose");
+const { findExtensionOwner } = require("../services/extensionOwnership");
 
 
 async function makeCallHandler(req, res) {
@@ -26,31 +27,26 @@ async function makeCallHandler(req, res) {
       });
     }
 
-    // ── Find owner user — check primary PBXDetails first, then assignedExtensions[]
+    // ── Find owner user by extension number + device (companies may reuse a number on different devices)
     let ownerUser = null;
+    let matchingExt = null;
+    let ambiguous = false;
     try {
-      ownerUser = await User.findOne({ "PBXDetails.PBX_EXTENSION_NUMBER": caller_extension })
-        .select("_id PBXDetails assignedExtensions").lean();
-      if (!ownerUser) {
-        ownerUser = await User.findOne({ "assignedExtensions.extensionNumber": caller_extension })
-          .select("_id PBXDetails assignedExtensions").lean();
-        console.log("[MakeCall] Primary lookup missed — found via assignedExtensions:", ownerUser ? ownerUser._id.toString() : "NOT FOUND");
-      }
+      const found = await findExtensionOwner({ extensionNumber: caller_extension, deviceId: assignedDeviceId });
+      if (found?.ambiguous) ambiguous = true;
+      else if (found) { ownerUser = found.user; matchingExt = found.entry; }
     } catch (dbErr) {
       ownerUser = null;
     }
 
+    if (ambiguous) {
+      return res.status(400).json({ status: "error", message: "This extension exists on more than one device. Device is required." });
+    }
     if (!ownerUser) {
       console.error("[MakeCall] ❌ Owner user not found for extension:", caller_extension);
       return res.status(400).json({ status: "error", message: "Caller extension not registered" });
     }
     console.log("[MakeCall] Owner user found:", ownerUser._id.toString());
-
-    // Resolve which extension entry matches (primary PBXDetails or assignedExtensions[])
-    const matchingExt =
-      ownerUser.PBXDetails?.PBX_EXTENSION_NUMBER === caller_extension
-        ? ownerUser.PBXDetails
-        : (ownerUser.assignedExtensions || []).find(e => e.extensionNumber === caller_extension) || ownerUser.PBXDetails;
 
     // Resolve deviceId: prefer widget-supplied value, fall back to matching ext, then owner primary
     const resolvedDeviceId = assignedDeviceId || matchingExt?.assignedDeviceId || ownerUser.PBXDetails?.assignedDeviceId || null;

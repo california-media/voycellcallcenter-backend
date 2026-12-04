@@ -13,6 +13,8 @@ const SKIP_PREFIXES = [
   "/favicon.ico",
   "/check",
   "/billing/webhook",       // stripe raw body
+  "/api/agent-status/heartbeat",
+  "/api/agent-status/company",
 ];
 
 function sanitizeBody(body) {

@@ -917,6 +917,9 @@ const syncStripeInvoices = async (userId, stripeCustomerId) => {
             billingPeriodEnd: periodEnd,
             stripeCreatedAt: si.created ? new Date(si.created * 1000) : null,
           },
+          // invoiceType is set by the purchase flow (updateAgentSeats etc.) — never overwrite it here.
+          // On first insert (upsert) it defaults to null; on update it is left untouched.
+          $setOnInsert: { invoiceType: null, seatFaceAmount: null, couponCode: null },
         },
         { upsert: true, new: true }
       );
@@ -987,18 +990,30 @@ const previewAgentSeats = async (req, res) => {
     const oldTotal = calcTotalPrice(plan, subscription.billingPeriod, subscription.agentCount);
     const additionalPerPeriod = newTotal - oldTotal; // extra cost per full billing period (USD)
 
-    // ── Calculate proration directly from subscription period dates ──────────
-    // This matches exactly what Stripe's always_invoice proration does, without
-    // making an extra Stripe API call (which is slow and sometimes fails).
-    //
-    // proratedAmount = additionalPerPeriod × (remainingMs / totalPeriodMs)
-    const now         = Date.now();
-    const periodStart = subscription.currentPeriodStart ? new Date(subscription.currentPeriodStart).getTime() : now;
-    const periodEnd   = subscription.currentPeriodEnd   ? new Date(subscription.currentPeriodEnd).getTime()   : now;
-    const totalMs     = Math.max(1, periodEnd - periodStart);
-    const remainingMs = Math.max(0, periodEnd - now);
-    const fraction    = remainingMs / totalMs;                // 0 → 1 (how much of the period is left)
-    const totalDays   = Math.round(totalMs / 86_400_000);
+    // ── Fetch live period dates from Stripe to avoid stale DB values ─────────
+    // MongoDB currentPeriodEnd can lag behind Stripe (webhook delay after renewal),
+    // causing preview to show $0 when Stripe would actually charge a full period.
+    const now = Date.now();
+    let periodStart = now;
+    let periodEnd   = now;
+    if (subscription.stripeSubscriptionId) {
+      try {
+        const stripeSub = await stripeService.retrieveSubscription(subscription.stripeSubscriptionId);
+        periodStart = stripeSub.current_period_start * 1000;
+        periodEnd   = stripeSub.current_period_end   * 1000;
+      } catch (_) {
+        // Stripe unavailable — fall back to DB values
+        periodStart = subscription.currentPeriodStart ? new Date(subscription.currentPeriodStart).getTime() : now;
+        periodEnd   = subscription.currentPeriodEnd   ? new Date(subscription.currentPeriodEnd).getTime()   : now;
+      }
+    } else {
+      periodStart = subscription.currentPeriodStart ? new Date(subscription.currentPeriodStart).getTime() : now;
+      periodEnd   = subscription.currentPeriodEnd   ? new Date(subscription.currentPeriodEnd).getTime()   : now;
+    }
+    const totalMs       = Math.max(1, periodEnd - periodStart);
+    const remainingMs   = Math.max(0, periodEnd - now);
+    const fraction      = remainingMs / totalMs;
+    const totalDays     = Math.round(totalMs / 86_400_000);
     const remainingDays = Math.ceil(remainingMs / 86_400_000);
 
     // Prorated charge in cents (what Stripe will actually charge)
@@ -1025,7 +1040,7 @@ const previewAgentSeats = async (req, res) => {
 // ─── Update Agent Seats (increase agent count on active subscription) ─────────
 const updateAgentSeats = async (req, res) => {
   try {
-    const { agentCount: rawAgentCount, couponCode } = req.body;
+    const { agentCount: rawAgentCount, couponCode, paymentMethodId, proratedAmountCents } = req.body;
     const newAgentCount = Math.max(1, parseInt(rawAgentCount) || 1);
     const userId = req.user._id;
 
@@ -1037,6 +1052,8 @@ const updateAgentSeats = async (req, res) => {
     if (!subscription) {
       return res.status(404).json({ success: false, message: "No active subscription found" });
     }
+
+    console.log(`[updateAgentSeats] userId=${userId} currentSeats=${subscription.agentCount} newSeats=${newAgentCount} stripeSubId=${subscription.stripeSubscriptionId || "(none)"} status=${subscription.status} billingPeriod=${subscription.billingPeriod}`);
 
     // Capture cancellation state before any Stripe update — re-applied afterward
     const wasCancellationScheduled = !!subscription.cancelAtPeriodEnd;
@@ -1085,6 +1102,8 @@ const updateAgentSeats = async (req, res) => {
       if (coupon) stripeCouponId = coupon.stripeCouponId;
     }
 
+    console.log(`[updateAgentSeats] extraSeatsAdded=${extraSeatsAdded} newTotal=$${newTotal} hasStripeSubId=${!!subscription.stripeSubscriptionId}`);
+
     // Update Stripe subscription with new price_data
     if (subscription.stripeSubscriptionId) {
       const stripeSub = await stripeService.retrieveSubscription(subscription.stripeSubscriptionId);
@@ -1117,8 +1136,19 @@ const updateAgentSeats = async (req, res) => {
       if (stripeCouponId) updateParams.discounts = [{ coupon: stripeCouponId }];
       const updatedSub = await stripeService.stripe.subscriptions.update(subscription.stripeSubscriptionId, updateParams);
 
-      // "always_invoice" creates a proration invoice immediately — pay it
-      const latestInvoice = updatedSub.latest_invoice;
+      // "always_invoice" creates a proration invoice immediately — pay it.
+      // latest_invoice may come back as a string ID if expand didn't resolve it fully,
+      // so explicitly retrieve it to guarantee we have a full object.
+      let latestInvoice = updatedSub.latest_invoice;
+      console.log(`[updateAgentSeats] latest_invoice raw type=${typeof latestInvoice} value=${typeof latestInvoice === "string" ? latestInvoice : latestInvoice?.id}`);
+      if (typeof latestInvoice === "string") {
+        latestInvoice = await stripeService.stripe.invoices.retrieve(latestInvoice, {
+          expand: ["payment_intent"],
+        });
+        console.log(`[updateAgentSeats] re-fetched invoice id=${latestInvoice?.id} amount_due=${latestInvoice?.amount_due} status=${latestInvoice?.status}`);
+      } else {
+        console.log(`[updateAgentSeats] latestInvoice id=${latestInvoice?.id} amount_due=${latestInvoice?.amount_due} status=${latestInvoice?.status}`);
+      }
       let clientSecret = null;
       let finalInvoice = latestInvoice;
 
@@ -1149,34 +1179,44 @@ const updateAgentSeats = async (req, res) => {
         const periodEnd = lineItem?.period?.end
           ? new Date(lineItem.period.end * 1000)
           : (subscription.currentPeriodEnd || null);
-        await Invoice.findOneAndUpdate(
+        const seatInvoiceType = `Additional Agent Seat${extraSeatsAdded !== 1 ? "s" : ""} (+${extraSeatsAdded})`;
+        const seatFaceAmt = finalInvoice?.amount_paid ?? Math.round(extraSeatsAdded * (plan.agentPrice || 0) * 100);
+        const savedInvoice = await Invoice.findOneAndUpdate(
           { stripeInvoiceId: finalInvoice.id },
           {
-            userId,
-            subscriptionId: subscription._id,
-            planId: subscription.planId._id || subscription.planId,
-            stripeInvoiceId: finalInvoice.id,
-            stripeCustomerId: subscription.stripeCustomerId,
-            stripeChargeId: finalInvoice.charge || null,
-            invoiceNumber: finalInvoice.number || null,
-            amount: finalInvoice.amount_due,
-            amountPaid: finalInvoice.amount_paid,
-            planAmount: calcPlanAmount(finalInvoice),
-            currency: finalInvoice.currency || "usd",
-            status: finalInvoice.status,
-            invoicePdf: finalInvoice.invoice_pdf || null,
-            hostedInvoiceUrl: finalInvoice.hosted_invoice_url || null,
-            billingPeriodStart: periodStart,
-            billingPeriodEnd: periodEnd,
-            stripeCreatedAt: finalInvoice.created ? new Date(finalInvoice.created * 1000) : new Date(),
-            couponCode: couponCode || null,
-            invoiceType: `Additional Agent Seat${extraSeatsAdded !== 1 ? "s" : ""} (+${extraSeatsAdded})`,
-            // seatFaceAmount = prorated amount for the extra seats only.
-            // With always_invoice, amountPaid IS the prorated amount, so we store it directly.
-            seatFaceAmount: finalInvoice?.amount_paid ?? Math.round(extraSeatsAdded * (plan.agentPrice || 0) * 100),
+            $set: {
+              userId,
+              subscriptionId: subscription._id,
+              planId: subscription.planId._id || subscription.planId,
+              stripeInvoiceId: finalInvoice.id,
+              stripeCustomerId: subscription.stripeCustomerId,
+              stripeChargeId: finalInvoice.charge || null,
+              invoiceNumber: finalInvoice.number || null,
+              amount: finalInvoice.amount_due,
+              // When invoice is paid via Stripe customer balance, amount_paid is 0 but the charge
+              // was real. Use amount_due as the effective paid amount in that case.
+              amountPaid: (finalInvoice.status === "paid" && finalInvoice.amount_paid === 0)
+                ? finalInvoice.amount_due
+                : finalInvoice.amount_paid,
+              planAmount: calcPlanAmount(finalInvoice),
+              currency: finalInvoice.currency || "usd",
+              status: finalInvoice.status,
+              invoicePdf: finalInvoice.invoice_pdf || null,
+              hostedInvoiceUrl: finalInvoice.hosted_invoice_url || null,
+              billingPeriodStart: periodStart,
+              billingPeriodEnd: periodEnd,
+              stripeCreatedAt: finalInvoice.created ? new Date(finalInvoice.created * 1000) : new Date(),
+              couponCode: couponCode || null,
+              // Always stamp invoiceType and seatFaceAmount — these are authoritative from this path
+              invoiceType: seatInvoiceType,
+              seatFaceAmount: seatFaceAmt,
+            },
           },
           { upsert: true, new: true }
         );
+        console.log(`[updateAgentSeats] invoice saved to DB — id=${savedInvoice?._id} stripeId=${finalInvoice.id} status=${finalInvoice.status} amountPaid=${finalInvoice.amount_paid} invoiceType="${seatInvoiceType}"`);
+      } else {
+        console.warn(`[updateAgentSeats] invoice NOT saved — finalInvoice.id=${finalInvoice?.id} status=${finalInvoice?.status}`);
       }
 
       // If the subscription was scheduled to cancel, Stripe may reset cancel_at_period_end
@@ -1197,9 +1237,121 @@ const updateAgentSeats = async (req, res) => {
       return res.json({ success: true, message: `Agent seats updated to ${newAgentCount}`, subscription, clientSecret });
     }
 
+    // ⚠️ NO stripeSubscriptionId — try standalone invoice via Stripe customer
+    const userForCharge = await User.findById(userId).select("stripeCustomerId");
+    if (!userForCharge?.stripeCustomerId) {
+      console.warn(`[updateAgentSeats] ⚠️ No Stripe customer — seats updated WITHOUT payment for subscription ${subscription._id}`);
+      subscription.agentCount = newAgentCount;
+      await subscription.save();
+      return res.json({ success: true, message: `Agent seats updated to ${newAgentCount}`, subscription, clientSecret: null });
+    }
+
+    const stripeCustomerId = userForCharge.stripeCustomerId;
+    const seatInvoiceType = `Additional Agent Seat${extraSeatsAdded !== 1 ? "s" : ""} (+${extraSeatsAdded})`;
+    const periodMultiplier = { monthly: 1, quarterly: 3, semiannual: 6, yearly: 12 }[subscription.billingPeriod] || 1;
+    const seatFaceAmt = Math.round(extraSeatsAdded * (plan.agentPrice || 0) * periodMultiplier * 100);
+    // Use prorated amount from frontend preview when provided — matches what the modal showed the user.
+    // Fall back to full period amount if preview wasn't passed.
+    const chargeAmount = (proratedAmountCents && proratedAmountCents > 0) ? Math.round(proratedAmountCents) : seatFaceAmt;
+    console.log(`[updateAgentSeats] standalone charge — stripeCustomerId=${stripeCustomerId} chargeAmount=${chargeAmount} seatFaceAmt=${seatFaceAmt} paymentMethodId=${paymentMethodId || "none"}`);
+
+    if (chargeAmount > 0) {
+      if (!paymentMethodId) {
+        console.warn(`[updateAgentSeats] no paymentMethodId for standalone charge — seats saved without payment`);
+        subscription.agentCount = newAgentCount;
+        await subscription.save();
+        return res.json({ success: true, message: `Agent seats updated to ${newAgentCount}`, subscription, clientSecret: null });
+      }
+
+      // Use PaymentIntent directly — bypasses Stripe customer balance which would otherwise
+      // absorb the charge and result in amount_paid=0 even though the card wasn't charged.
+      let pi;
+      let clientSecret = null;
+      try {
+        pi = await stripeService.stripe.paymentIntents.create({
+          amount: chargeAmount,
+          currency: "usd",
+          customer: stripeCustomerId,
+          payment_method: paymentMethodId,
+          confirm: true,
+          off_session: true,
+          description: `${seatInvoiceType} — ${plan.name} (${subscription.billingPeriod})`,
+          metadata: {
+            userId: userId.toString(),
+            subscriptionId: subscription._id.toString(),
+            invoiceType: seatInvoiceType,
+          },
+        });
+        console.log(`[updateAgentSeats] PI created — id=${pi.id} status=${pi.status} amount=${pi.amount}`);
+        if (pi.status === "requires_action" || pi.status === "requires_payment_method") {
+          clientSecret = pi.client_secret;
+        }
+      } catch (piErr) {
+        console.error(`[updateAgentSeats] PI error — ${piErr.message}`);
+        if (piErr.raw?.payment_intent?.client_secret) {
+          clientSecret = piErr.raw.payment_intent.client_secret;
+        } else {
+          return res.status(402).json({ success: false, message: piErr.message || "Payment failed" });
+        }
+      }
+
+      const piStatus = pi?.status === "succeeded" ? "paid" : "open";
+      const piAmountPaid = pi?.status === "succeeded" ? (pi.amount_received || chargeAmount) : 0;
+      const syntheticInvoiceId = `pi_standalone_${pi?.id || Date.now()}`;
+
+      // Retrieve charge receipt URL so the user can view/download the payment confirmation
+      let receiptUrl = null;
+      if (pi?.status === "succeeded" && pi?.latest_charge) {
+        try {
+          const charge = await stripeService.stripe.charges.retrieve(pi.latest_charge);
+          receiptUrl = charge.receipt_url || null;
+        } catch (_) {}
+      }
+
+      // Generate sequential invoice number for PI-based charges (no Stripe invoice)
+      const now = new Date();
+      const piSeq = await Invoice.countDocuments({ stripeInvoiceId: /^pi_standalone_/ }) + 1;
+      const piInvoiceNumber = `SEAT-${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, "0")}-${String(piSeq).padStart(4, "0")}`;
+
+      const savedInvoice = await Invoice.findOneAndUpdate(
+        { stripeInvoiceId: syntheticInvoiceId },
+        {
+          $set: {
+            userId,
+            subscriptionId: subscription._id,
+            planId: subscription.planId._id || subscription.planId,
+            stripeInvoiceId: syntheticInvoiceId,
+            stripeCustomerId,
+            stripeChargeId: pi?.latest_charge || null,
+            invoiceNumber: piInvoiceNumber,
+            amount: chargeAmount,
+            amountPaid: piAmountPaid,
+            planAmount: chargeAmount,
+            currency: "usd",
+            status: piStatus,
+            invoicePdf: receiptUrl,
+            hostedInvoiceUrl: receiptUrl,
+            billingPeriodStart: subscription.currentPeriodStart || null,
+            billingPeriodEnd: subscription.currentPeriodEnd || null,
+            stripeCreatedAt: new Date(),
+            couponCode: couponCode || null,
+            invoiceType: seatInvoiceType,
+            seatFaceAmount: chargeAmount,
+          },
+        },
+        { upsert: true, new: true }
+      );
+      console.log(`[updateAgentSeats] PI invoice saved — id=${savedInvoice?._id} piId=${pi?.id} status=${piStatus} amountPaid=${piAmountPaid} invoiceType="${seatInvoiceType}"`);
+
+      subscription.agentCount = newAgentCount;
+      await subscription.save();
+      return res.json({ success: true, message: `Agent seats updated to ${newAgentCount}`, subscription, clientSecret });
+    }
+
+    // chargeAmount is 0 (free plan seat) — no charge needed
+    console.log(`[updateAgentSeats] chargeAmount=0 — no charge needed`);
     subscription.agentCount = newAgentCount;
     await subscription.save();
-
     res.json({ success: true, message: `Agent seats updated to ${newAgentCount}`, subscription, clientSecret: null });
   } catch (err) {
     console.error("updateAgentSeats error:", err);
@@ -1208,6 +1360,82 @@ const updateAgentSeats = async (req, res) => {
 };
 
 // ─── Get Invoices ─────────────────────────────────────────────────────────────
+const applyCreditsToOpenInvoices = async (userId) => {
+  const user = await User.findById(userId).select("creditBalance");
+  if (!user || !user.creditBalance || user.creditBalance <= 0) return;
+
+  const openInvoices = await Invoice.find({ userId, status: "open" }).sort({ stripeCreatedAt: 1 });
+  if (!openInvoices.length) return;
+
+  let remainingCreditCents = Math.round(user.creditBalance * 100);
+
+  for (const inv of openInvoices) {
+    if (remainingCreditCents <= 0) break;
+    const totalCents = inv.amount || inv.planAmount || 0;
+    const alreadyPaid = inv.amountPaid || 0;
+    const pendingCents = Math.max(0, totalCents - alreadyPaid);
+    if (pendingCents <= 0) continue;
+
+    const deduct = Math.min(remainingCreditCents, pendingCents);
+    inv.amountPaid = alreadyPaid + deduct;
+    inv.creditDeductedCents = (inv.creditDeductedCents || 0) + deduct;
+    if (inv.amountPaid >= totalCents) inv.status = "paid";
+    await inv.save();
+    remainingCreditCents -= deduct;
+  }
+
+  const deductedTotal = Math.round(user.creditBalance * 100) - remainingCreditCents;
+  if (deductedTotal > 0) {
+    user.creditBalance = Math.max(0, user.creditBalance - deductedTotal / 100);
+    await user.save();
+    console.log(`[applyCreditsToOpenInvoices] deducted $${(deductedTotal/100).toFixed(2)} from user ${userId} credits — new balance $${user.creditBalance}`);
+  }
+};
+
+// ── One billing history: Stripe invoices + phone-number charges ───────────────
+// Card payments for numbers have BOTH an invoice and a DIDTransaction → show them once
+// (the invoice row, with the number attached). Credits payments only have a DIDTransaction.
+// Rows keep their original fields plus `source` ("invoice" | "transaction") and `date`.
+const buildCombinedHistory = async (userId, page, limit) => {
+  const DIDTransaction = require("../models/DIDTransaction");
+  const [invoices, txs] = await Promise.all([
+    Invoice.find({ userId }).populate("planId", "name").lean(),
+    DIDTransaction.find({ userId }).lean(),
+  ]);
+
+  const NUMBER_INVOICE_TYPES = new Set(["Number Renewal", "Number Activation"]);
+  const invByStripeId = new Map(invoices.map((i) => [i.stripeInvoiceId, i]));
+  const usedInvoices = new Set();
+  const keptTxs = [];
+  for (const t of txs) {
+    // 1) Linked directly (newer rows store the Stripe invoice id)
+    let inv = t.invoiceId ? invByStripeId.get(t.invoiceId) : null;
+    // 2) Older rows: card-paid number charge ↔ number invoice, same amount, within 10 minutes
+    if (!inv && /paid by card/i.test(t.description || "")) {
+      const tTime = new Date(t.createdAt).getTime();
+      inv = invoices.find((i) =>
+        !usedInvoices.has(String(i._id)) && NUMBER_INVOICE_TYPES.has(i.invoiceType) &&
+        Math.round(Number(t.amount) * 100) === Number(i.amountPaid || i.amount) &&
+        Math.abs(new Date(i.stripeCreatedAt || i.createdAt).getTime() - tTime) <= 10 * 60 * 1000);
+    }
+    if (inv) {
+      usedInvoices.add(String(inv._id));
+      // show which number(s) the invoice was for (one card charge can cover several numbers)
+      if (t.number) inv.number = inv.number && inv.number !== t.number ? `${inv.number}, +${t.number}` : t.number;
+      inv.didTransactionType = t.type;
+      continue;
+    }
+    keptTxs.push(t);
+  }
+
+  const rows = [
+    ...invoices.map((i) => ({ ...i, source: "invoice", date: i.stripeCreatedAt || i.createdAt })),
+    ...keptTxs.map((t) => ({ ...t, source: "transaction", date: t.createdAt })),
+  ].sort((a, b) => new Date(b.date) - new Date(a.date));
+
+  return { rows: rows.slice((page - 1) * limit, page * limit), total: rows.length };
+};
+
 const getInvoices = async (req, res) => {
   try {
     const { page = 1, limit = 10 } = req.query;
@@ -1219,6 +1447,29 @@ const getInvoices = async (req, res) => {
     // Sync from Stripe if user has a Stripe customer (covers local dev without webhooks)
     if (user?.stripeCustomerId) {
       await syncStripeInvoices(userId, user.stripeCustomerId);
+    }
+
+    // Auto-apply any available credits to open invoices on every fetch
+    await applyCreditsToOpenInvoices(userId);
+
+    // combined=1 → one billing history: Stripe invoices + phone-number charges (DIDTransactions)
+    if (req.query.combined === "1" || req.query.combined === "true") {
+      const { rows, total: combinedTotal } = await buildCombinedHistory(userId, parseInt(page), parseInt(limit));
+      const userObjIdC = new mongoose.Types.ObjectId(userId.toString());
+      const sumC = await Invoice.aggregate([
+        { $match: { userId: userObjIdC, status: { $in: ["paid", "open", "uncollectible"] } } },
+        { $group: { _id: null, totalPaid: { $sum: "$amountPaid" }, totalDue: { $sum: "$amount" }, totalBills: { $sum: 1 } } },
+      ]);
+      const { totalPaid: tp = 0, totalDue: td = 0, totalBills: tb = 0 } = sumC[0] || {};
+      return res.json({
+        success: true,
+        invoices: rows,
+        total: combinedTotal,
+        page: parseInt(page),
+        limit: parseInt(limit),
+        totalPages: Math.ceil(combinedTotal / parseInt(limit)),
+        summary: { totalPaid: tp, totalDue: td, totalBills: tb },
+      });
     }
 
     const [invoices, total] = await Promise.all([

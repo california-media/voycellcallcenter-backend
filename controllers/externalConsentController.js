@@ -79,6 +79,121 @@ exports.getConfig = async (req, res) => {
   }
 };
 
+// Meta "components" for an approved template. params.body fills the body
+// variables in order; params.headerMediaUrl replaces the template's saved
+// header image/video/document for this one message.
+const buildComponents = (template, params) => {
+  const components = [];
+
+  const header = template.components.find(c => c.type === "HEADER");
+  const headerMediaUrl = params.headerMediaUrl || header?.media?.s3Url;
+  if (header?.format === "TEXT" && /{{.*?}}/.test(header.text || "") && params.header) {
+    components.push({ type: "header", parameters: [{ type: "text", text: params.header }] });
+  }
+  if (header?.format === "IMAGE" && headerMediaUrl) {
+    components.push({ type: "header", parameters: [{ type: "image", image: { link: headerMediaUrl } }] });
+  }
+  if (header?.format === "VIDEO" && headerMediaUrl) {
+    components.push({ type: "header", parameters: [{ type: "video", video: { link: headerMediaUrl } }] });
+  }
+  if (header?.format === "DOCUMENT" && headerMediaUrl) {
+    components.push({ type: "header", parameters: [{ type: "document", document: { link: headerMediaUrl, filename: header.media?.fileName || "file" } }] });
+  }
+
+  const body = template.components.find(c => c.type === "BODY");
+  if (body && /{{.*?}}/.test(body.text || "")) {
+    const namedExamples = body.example?.body_text_named_params || [];
+    const isNamed = template.parameter_format?.toUpperCase() === "NAMED" || namedExamples.length > 0;
+    if (isNamed && namedExamples.length > 0) {
+      components.push({
+        type: "body",
+        parameters: namedExamples.map((ex, i) => ({
+          type: "text",
+          parameter_name: ex.param_name,
+          text: params.body?.[i] || ""
+        }))
+      });
+    } else if (!isNamed && params.body?.length) {
+      components.push({
+        type: "body",
+        parameters: params.body.map(t => ({ type: "text", text: t }))
+      });
+    }
+  }
+
+  const buttonsComp = template.components.find(c => c.type === "BUTTONS");
+  if (buttonsComp?.buttons?.length) {
+    buttonsComp.buttons.forEach((btn, index) => {
+      if (btn.type === "QUICK_REPLY") {
+        components.push({
+          type: "button",
+          sub_type: "quick_reply",
+          index,
+          parameters: [{ type: "payload", payload: btn.text }]
+        });
+      }
+    });
+  }
+
+  return components;
+};
+
+// Sends the template from the company's WABA and saves it to the chat
+// history. Returns Meta's message id.
+const sendTemplateViaMeta = async (companyAdmin, template, { phone, contactName, params }) => {
+  const { phoneNumberId, accessToken } = companyAdmin.whatsappWaba;
+  const components = buildComponents(template, params);
+
+  const metaPayload = {
+    messaging_product: "whatsapp",
+    to: phone,
+    type: "template",
+    template: {
+      name: template.name,
+      language: { code: template.language || "en_US" },
+      ...(components.length && { components })
+    }
+  };
+
+  const { data } = await axios.post(
+    `https://graph.facebook.com/v19.0/${phoneNumberId}/messages`,
+    metaPayload,
+    { headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" } }
+  );
+
+  const metaMessageId = data.messages?.[0]?.id;
+
+  await WhatsAppMessage.create({
+    userId: companyAdmin._id,
+    to: phone,
+    from: phoneNumberId,
+    phoneNumberId,
+    senderName: contactName || phone,
+    direction: "outgoing",
+    messageType: "template",
+    conversationId: phone,
+    metaMessageId,
+    messageTimestamp: new Date(),
+    content: {
+      template: {
+        name: template.name,
+        language: template.language,
+        components: template.components,
+        params,
+        resolved: {
+          header: params.header || null,
+          body: Array.isArray(params.body) ? params.body.join(" ") : null,
+          buttons: []
+        }
+      }
+    },
+    status: "sent",
+    raw: data
+  });
+
+  return metaMessageId;
+};
+
 exports.sendConsent = async (req, res) => {
   try {
     const {
@@ -111,8 +226,6 @@ exports.sendConsent = async (req, res) => {
       });
     }
 
-    const { phoneNumberId, accessToken } = companyAdmin.whatsappWaba;
-
     const template = await WabaTemplate.findOne({
       user: companyAdmin._id,
       name: templateName,
@@ -125,103 +238,7 @@ exports.sendConsent = async (req, res) => {
       });
     }
 
-    const components = [];
-
-    const header = template.components.find(c => c.type === "HEADER");
-    if (header?.format === "TEXT" && /{{.*?}}/.test(header.text || "") && params.header) {
-      components.push({ type: "header", parameters: [{ type: "text", text: params.header }] });
-    }
-    if (header?.format === "IMAGE" && header.media?.s3Url) {
-      components.push({ type: "header", parameters: [{ type: "image", image: { link: header.media.s3Url } }] });
-    }
-    if (header?.format === "VIDEO" && header.media?.s3Url) {
-      components.push({ type: "header", parameters: [{ type: "video", video: { link: header.media.s3Url } }] });
-    }
-    if (header?.format === "DOCUMENT" && header.media?.s3Url) {
-      components.push({ type: "header", parameters: [{ type: "document", document: { link: header.media.s3Url, filename: header.media.fileName || "file" } }] });
-    }
-
-    const body = template.components.find(c => c.type === "BODY");
-    if (body && /{{.*?}}/.test(body.text || "")) {
-      const namedExamples = body.example?.body_text_named_params || [];
-      const isNamed = template.parameter_format?.toUpperCase() === "NAMED" || namedExamples.length > 0;
-      if (isNamed && namedExamples.length > 0) {
-        components.push({
-          type: "body",
-          parameters: namedExamples.map((ex, i) => ({
-            type: "text",
-            parameter_name: ex.param_name,
-            text: params.body?.[i] || ""
-          }))
-        });
-      } else if (!isNamed && params.body?.length) {
-        components.push({
-          type: "body",
-          parameters: params.body.map(t => ({ type: "text", text: t }))
-        });
-      }
-    }
-
-    const buttonsComp = template.components.find(c => c.type === "BUTTONS");
-    if (buttonsComp?.buttons?.length) {
-      buttonsComp.buttons.forEach((btn, index) => {
-        if (btn.type === "QUICK_REPLY") {
-          components.push({
-            type: "button",
-            sub_type: "quick_reply",
-            index,
-            parameters: [{ type: "payload", payload: btn.text }]
-          });
-        }
-      });
-    }
-
-    const metaPayload = {
-      messaging_product: "whatsapp",
-      to: phone,
-      type: "template",
-      template: {
-        name: template.name,
-        language: { code: template.language || "en_US" },
-        ...(components.length && { components })
-      }
-    };
-
-    const { data } = await axios.post(
-      `https://graph.facebook.com/v19.0/${phoneNumberId}/messages`,
-      metaPayload,
-      { headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" } }
-    );
-
-    const metaMessageId = data.messages?.[0]?.id;
-
-    await WhatsAppMessage.create({
-      userId: companyAdmin._id,
-      to: phone,
-      from: phoneNumberId,
-      phoneNumberId,
-      senderName: contactName || phone,
-      direction: "outgoing",
-      messageType: "template",
-      conversationId: phone,
-      metaMessageId,
-      messageTimestamp: new Date(),
-      content: {
-        template: {
-          name: template.name,
-          language: template.language,
-          components: template.components,
-          params,
-          resolved: {
-            header: params.header || null,
-            body: Array.isArray(params.body) ? params.body.join(" ") : null,
-            buttons: []
-          }
-        }
-      },
-      status: "sent",
-      raw: data
-    });
+    const metaMessageId = await sendTemplateViaMeta(companyAdmin, template, { phone, contactName, params });
 
     const consent = await ConsentRequest.create({
       companyAdminId: companyAdmin._id,
@@ -241,6 +258,43 @@ exports.sendConsent = async (req, res) => {
     });
   } catch (err) {
     console.error("[external:consent:send]", err.response?.data || err.message);
+    return res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+// Plain template send for external CRMs (welcome messages etc.) — no
+// consent tracking or callback. Same body as /consent/send minus the
+// consent fields; params.headerMediaUrl sends a per-message header image.
+exports.sendTemplate = async (req, res) => {
+  try {
+    const { phone, contactName, templateName, params = {} } = req.body;
+
+    if (!phone || !templateName) {
+      return res.status(400).json({ success: false, message: "phone, templateName are required" });
+    }
+
+    const companyAdmin = await resolveCompanyAdmin(req.user);
+    if (!companyAdmin?.whatsappWaba) {
+      return res.status(400).json({ success: false, message: "WABA not connected for this account" });
+    }
+
+    const template = await WabaTemplate.findOne({
+      user: companyAdmin._id,
+      name: templateName,
+      status: "APPROVED"
+    });
+    if (!template) {
+      return res.status(404).json({
+        success: false,
+        message: `Approved template "${templateName}" not found`
+      });
+    }
+
+    const metaMessageId = await sendTemplateViaMeta(companyAdmin, template, { phone, contactName, params });
+
+    return res.status(201).json({ success: true, message: "Template sent", metaMessageId });
+  } catch (err) {
+    console.error("[external:template:send]", err.response?.data || err.message);
     return res.status(500).json({ success: false, message: err.message });
   }
 };

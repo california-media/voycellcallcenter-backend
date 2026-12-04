@@ -19,6 +19,7 @@ const {
   deleteCompanyBySuperAdmin,
   createCompanyAdmin,
   createAgentBySuperAdmin,
+  deleteAgentBySuperAdmin,
   resetUserPassword,
   updateUserVerification,
   updateUserContact,
@@ -26,7 +27,9 @@ const {
   adjustBalance,
   getCompanyExtensions,
   setCompanyExtensions,
+  setCompanyCallCharges,
   toggleCompanyExtensionEnabled,
+  setCompanyTestAccount,
   setCallerPreferences,
 } = require("../../controllers/admin/superAdminController");
 
@@ -66,6 +69,7 @@ router.post("/deleteCompany", deleteCompanyBySuperAdmin);
 // User management (SuperAdmin)
 router.post("/createCompanyAdmin", createCompanyAdmin);
 router.post("/createAgent", createAgentBySuperAdmin);
+router.delete("/deleteAgent/:id", deleteAgentBySuperAdmin);
 router.post("/resetUserPassword", resetUserPassword);
 router.put("/updateUserVerification", updateUserVerification);
 router.put("/updateUserContact", updateUserContact);
@@ -75,8 +79,11 @@ router.put("/adjustBalance", adjustBalance);
 // Company extension management (SuperAdmin)
 router.get("/companies/:userId/extensions", getCompanyExtensions);
 router.put("/companies/:userId/extensions", setCompanyExtensions);
+router.put("/companies/:userId/call-charges", setCompanyCallCharges);
 router.patch("/companies/:userId/extension/:extensionNumber/toggle", toggleCompanyExtensionEnabled);
 router.put("/companies/:userId/caller-preferences", setCallerPreferences);
+// Internal test company: number renewals never charged
+router.put("/companies/:userId/test-account", setCompanyTestAccount);
 
 // SuperAdmin WhatsApp campaigns
 const {
@@ -93,9 +100,13 @@ router.post("/whatsapp/campaignsById", getAdminCampaignById);
 const {
   getAllCompaniesBilling,
   getCompanyInvoices,
+  getBillingStats,
+  markInvoicePaid,
 } = require("../../controllers/admin/adminBillingController");
 
+router.get("/billing/stats", getBillingStats);
 router.post("/billing", getAllCompaniesBilling);
 router.post("/billing/invoices", getCompanyInvoices);
+router.post("/invoices/mark-paid", markInvoicePaid);
 
 module.exports = router;

@@ -1,8 +1,9 @@
 const express = require("express");
 const router = express.Router();
-const { getUserSessions, getSessionStats } = require("../../controllers/admin/userSessionsController");
+const { getUserSessions, getSessionStats, getDistinctUsers } = require("../../controllers/admin/userSessionsController");
 
-router.get("/", getUserSessions);
+router.get("/users", getDistinctUsers);
 router.get("/stats", getSessionStats);
+router.get("/", getUserSessions);
 
 module.exports = router;

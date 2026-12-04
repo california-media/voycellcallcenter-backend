@@ -50,10 +50,17 @@ async function createGoogleMeetEvent(user, meetingObj, timezone = 'UTC') {
       conferenceDataVersion: 1,
     });
 
-    const meetLink = response.data?.hangoutLink;
-    return meetLink || null;
+    const data = response.data;
+    // hangoutLink is deprecated in some API versions — fall back to entryPoints
+    const meetLink =
+      data?.hangoutLink ||
+      data?.conferenceData?.entryPoints?.find((e) => e.entryPointType === "video")?.uri ||
+      null;
+
+    console.log(`[googleCalendar] event created id=${data?.id} meetLink=${meetLink}`);
+    return meetLink;
   } catch (error) {
-    console.error('Google Calendar API Error:', error);
+    console.error('[googleCalendar] Calendar API Error:', error?.response?.data || error.message);
     return null;
   }
 }

@@ -70,6 +70,11 @@ const getOrCreateCustomer = async (user) => {
     name: `${user.firstname || ""} ${user.lastname || ""}`.trim(),
     metadata: { userId: user._id.toString() },
   });
+  // Always save the new id — also when the old one was missing in this Stripe mode
+  // (e.g. a test-mode customer id on the live account). Callers only saved it when empty.
+  const User = require("../models/userModel");
+  await User.updateOne({ _id: user._id }, { $set: { stripeCustomerId: customer.id } });
+  user.stripeCustomerId = customer.id;
   return customer;
 };
 

@@ -178,4 +178,25 @@ const getSessionStats = async (req, res) => {
   }
 };
 
-module.exports = { saveUserSession, getUserSessions, getSessionStats };
+// GET /superAdmin/user-sessions/users — distinct users who have sessions
+const getDistinctUsers = async (req, res) => {
+  try {
+    const users = await UserSession.aggregate([
+      { $match: { userId: { $exists: true, $ne: null } } },
+      {
+        $group: {
+          _id: "$userId",
+          userName:  { $max: "$userName" },
+          userEmail: { $max: "$userEmail" },
+          userRole:  { $max: "$userRole" },
+        },
+      },
+      { $sort: { userName: 1 } },
+    ]);
+    res.json({ success: true, users });
+  } catch (err) {
+    res.status(500).json({ success: false, message: "Failed to fetch users" });
+  }
+};
+
+module.exports = { saveUserSession, getUserSessions, getSessionStats, getDistinctUsers };

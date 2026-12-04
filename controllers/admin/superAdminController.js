@@ -9,6 +9,7 @@ const FRONTEND_URL = process.env.FRONTEND_URL || "http://localhost:3000";
 const getDeviceToken = require("../../services/yeastarTokenService").getDeviceToken;
 const axios = require("axios");
 const { getConfig } = require("../../utils/getConfig");
+const { findExtensionConflict, validateExtensionList } = require("../../services/extensionOwnership");
 
 // Yeastar PBX devices use self-signed / private-CA certificates.
 // Node.js rejects these by default; Postman ignores them.
@@ -170,7 +171,7 @@ exports.getAllCompanyAdmins = async (req, res) => {
     const [companyAdmins, totalAdmins] = await Promise.all([
       User.find(companyAdminQuery)
         .select(
-          "_id firstname lastname email createdAt extensionNumber PBXDetails telephone phonenumbers sipSecret extensionStatus accountStatus userInfo.companyName planStatus trialStartedAt trialEndsAt trialDurationDays accessPausedByAdmin accessPausedAt isVerified emailVerified creditBalance assignedExtensions"
+          "_id firstname lastname email createdAt extensionNumber PBXDetails telephone phonenumbers sipSecret extensionStatus accountStatus userInfo.companyName planStatus trialStartedAt trialEndsAt trialDurationDays accessPausedByAdmin accessPausedAt isVerified emailVerified creditBalance assignedExtensions isTestAccount"
         )
         .skip(skip)
         .limit(limit)
@@ -547,15 +548,23 @@ exports.editCompanyAdminAndAgent = async (req, res) => {
         );
         finalAssignedDeviceId = assignedDeviceId;
       } else {
-        // No device in request — fall back to company admin's device
-        const companyAdmin = await User.findById(user.createdByWhichCompanyAdmin);
-        if (!companyAdmin) {
-          return res.status(400).json({ error: "Company Admin not found for this user." });
+        // No device in request — use the agent's own pool device for this number,
+        // else fall back to company admin's device
+        const ownEntry = (user.assignedExtensions || []).find(
+          (e) => String(e.extensionNumber).trim() === String(extensionNumber).trim() && e.assignedDeviceId
+        );
+        if (ownEntry) {
+          finalAssignedDeviceId = ownEntry.assignedDeviceId;
+        } else {
+          const companyAdmin = await User.findById(user.createdByWhichCompanyAdmin);
+          if (!companyAdmin) {
+            return res.status(400).json({ error: "Company Admin not found for this user." });
+          }
+          if (!companyAdmin.PBXDetails?.assignedDeviceId) {
+            return res.status(400).json({ error: "No PBX device assigned to this Company Admin." });
+          }
+          finalAssignedDeviceId = companyAdmin.PBXDetails.assignedDeviceId;
         }
-        if (!companyAdmin.PBXDetails?.assignedDeviceId) {
-          return res.status(400).json({ error: "No PBX device assigned to this Company Admin." });
-        }
-        finalAssignedDeviceId = companyAdmin.PBXDetails.assignedDeviceId;
         deviceOwnerSuperAdmin = await User.findOne({
           role: "superadmin",
           "PBXDevices.deviceId": finalAssignedDeviceId,
@@ -635,23 +644,13 @@ exports.editCompanyAdminAndAgent = async (req, res) => {
       // ===============================================
 
       if (PBX_EXTENSION_NUMBER) {
-        const existingExtensionUser = await User.findOne({
-          _id: { $ne: userId }, // exclude current user
-          role: { $in: ["companyAdmin", "user"] },
-          "PBXDetails.PBX_EXTENSION_NUMBER": PBX_EXTENSION_NUMBER,
+        const conflict = await findExtensionConflict({
+          userId,
+          extensionNumber: PBX_EXTENSION_NUMBER,
+          deviceId: finalAssignedDeviceId,
         });
-
-
-
-        if (existingExtensionUser) {
-
-          const fullName = `${existingExtensionUser.firstname} ${existingExtensionUser.lastname}`.trim();
-
-          const userRole = existingExtensionUser.role === "companyAdmin" ? "Company Admin" : "User";
-
-          return res.status(400).json({
-            error: `Extension ${PBX_EXTENSION_NUMBER} is already used by ${fullName} (${userRole}).`,
-          });
+        if (conflict) {
+          return res.status(400).json({ error: conflict.message });
         }
       }
 
@@ -906,6 +905,22 @@ exports.updateMultipleYeastarUsersBySuperAdmin = async (req, res) => {
             reason: "User not found",
           });
           continue;
+        }
+
+        if (PBX_EXTENSION_NUMBER) {
+          const extConflict = await findExtensionConflict({
+            userId,
+            extensionNumber: PBX_EXTENSION_NUMBER,
+            deviceId,
+          });
+          if (extConflict) {
+            updatedUsers.push({
+              userId,
+              status: "failed",
+              reason: extConflict.message,
+            });
+            continue;
+          }
         }
 
         // =====================================================
@@ -1546,6 +1561,20 @@ exports.createCompanyAdmin = async (req, res) => {
 };
 
 // ─── Create Agent (SuperAdmin) ────────────────────────────────────────────────
+exports.deleteAgentBySuperAdmin = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const user = await User.findById(id);
+    if (!user || user.role !== "user")
+      return res.status(404).json({ error: "Agent not found" });
+    await User.findByIdAndDelete(id);
+    return res.status(200).json({ success: true, message: "Agent deleted successfully" });
+  } catch (err) {
+    console.error("deleteAgentBySuperAdmin error:", err);
+    res.status(500).json({ error: err.message });
+  }
+};
+
 exports.createAgentBySuperAdmin = async (req, res) => {
   try {
     const {
@@ -1773,10 +1802,50 @@ exports.getCompanyExtensions = async (req, res) => {
       .select("assignedExtensions firstname lastname email")
       .lean();
     if (!user) return res.status(404).json({ error: "User not found" });
-    res.json({ extensions: user.assignedExtensions || [] });
+    // Numbers only an agent holds (single-channel extensions moved off the admin), so the
+    // superadmin can still see and change their "Charge for calls" setting
+    const ownTels = new Set((user.assignedExtensions || []).map((e) => String(e.PBX_TELEPHONE || "").replace(/\D/g, "")));
+    const agents = await User.find({ createdByWhichCompanyAdmin: user._id, role: "user" })
+      .select("firstname lastname assignedExtensions").lean();
+    const agentExtensions = [];
+    for (const a of agents) {
+      for (const e of a.assignedExtensions || []) {
+        const tel = String(e.PBX_TELEPHONE || "").replace(/\D/g, "");
+        if (!tel || ownTels.has(tel)) continue;
+        agentExtensions.push({
+          extensionNumber: e.extensionNumber, PBX_TELEPHONE: e.PBX_TELEPHONE, chargeCalls: e.chargeCalls !== false,
+          agentId: a._id, agentName: `${a.firstname || ""} ${a.lastname || ""}`.trim(),
+        });
+      }
+    }
+    res.json({ extensions: user.assignedExtensions || [], agentExtensions });
   } catch (err) {
     console.error("getCompanyExtensions error:", err);
     res.status(500).json({ error: "Failed to fetch extensions" });
+  }
+};
+
+// ── PUT /superAdmin/companies/:userId/call-charges ────────────────────────────
+// Turns "Charge for calls" on/off for one number on every entry in the company
+// (the admin's and any agent's), e.g. for a number an agent holds.
+exports.setCompanyCallCharges = async (req, res) => {
+  try {
+    const { PBX_TELEPHONE, chargeCalls } = req.body || {};
+    if (typeof chargeCalls !== "boolean") return res.status(400).json({ error: "chargeCalls must be true or false" });
+    const tel = PBX_TELEPHONE == null ? "" : String(PBX_TELEPHONE).trim();
+    if (!tel) return res.status(400).json({ error: "PBX_TELEPHONE is required" });
+    const admin = await User.findOne({ _id: req.params.userId, role: "companyAdmin" }).select("_id").lean();
+    if (!admin) return res.status(404).json({ error: "Company not found" });
+    const r = await User.updateMany(
+      { $or: [{ _id: admin._id }, { createdByWhichCompanyAdmin: admin._id }], "assignedExtensions.PBX_TELEPHONE": tel },
+      { $set: { "assignedExtensions.$[x].chargeCalls": chargeCalls } },
+      { arrayFilters: [{ "x.PBX_TELEPHONE": tel }] }
+    );
+    if (!r.matchedCount) return res.status(404).json({ error: "Number not found in this company" });
+    res.json({ success: true, PBX_TELEPHONE: tel, chargeCalls });
+  } catch (err) {
+    console.error("setCompanyCallCharges error:", err);
+    res.status(500).json({ error: "Failed to update call charges" });
   }
 };
 
@@ -1787,8 +1856,28 @@ exports.setCompanyExtensions = async (req, res) => {
     if (!Array.isArray(extensions)) {
       return res.status(400).json({ error: "extensions must be an array" });
     }
-    const cleaned = extensions
-      .filter((e) => e.extensionNumber && e.PBX_TELEPHONE)
+    // Keep the original "added" date for existing extensions; stamp new ones with now
+    const before = await User.findById(req.params.userId).select("assignedExtensions PBXDetails").lean();
+    const prevAdded = new Map(
+      (before?.assignedExtensions || []).map((e) => [String(e.PBX_TELEPHONE), e.addedAt || null])
+    );
+    const prevByTel = new Map(
+      (before?.assignedExtensions || []).map((e) => [String(e.PBX_TELEPHONE), e])
+    );
+    // Trim once: the same list is validated and saved
+    const incoming = extensions
+      .map((e) => ({
+        ...e,
+        extensionNumber: e.extensionNumber == null ? "" : String(e.extensionNumber).trim(),
+        PBX_TELEPHONE:   e.PBX_TELEPHONE   == null ? "" : String(e.PBX_TELEPHONE).trim(),
+      }))
+      .filter((e) => e.extensionNumber && e.PBX_TELEPHONE);
+    const extError = await validateExtensionList({
+      userId: req.params.userId,
+      extensions: incoming,
+    });
+    if (extError) return res.status(400).json({ error: extError });
+    const cleaned = incoming
       .map((e) => ({
         extensionNumber:  String(e.extensionNumber).trim(),
         PBX_TELEPHONE:    String(e.PBX_TELEPHONE).trim(),
@@ -1797,9 +1886,98 @@ exports.setCompanyExtensions = async (req, res) => {
         pbxType:          e.pbxType === "local" ? "local" : "cloud",
         channels:         typeof e.channels === "number" ? e.channels : 1,
         nickname:         e.nickname          ? String(e.nickname).trim()          : null,
+        monthlyPrice:     Number(e.monthlyPrice) >= 0 ? Number(e.monthlyPrice) : 0,
+        perMinuteRate:    Number(e.perMinuteRate) >= 0 ? Number(e.perMinuteRate) : 0,
+        // "Charge for calls": keep the saved value when a caller doesn't send the field
+        chargeCalls:      typeof e.chargeCalls === "boolean"
+                            ? e.chargeCalls
+                            : prevByTel.get(String(e.PBX_TELEPHONE).trim())?.chargeCalls !== false,
+        addedAt:          prevAdded.has(String(e.PBX_TELEPHONE).trim())
+                            ? prevAdded.get(String(e.PBX_TELEPHONE).trim())
+                            : new Date(),
+        initialChargeAt:     prevByTel.get(String(e.PBX_TELEPHONE).trim())?.initialChargeAt || null,
+        initialChargeAmount: prevByTel.get(String(e.PBX_TELEPHONE).trim())?.initialChargeAmount || 0,
         ...(e.inAdminPool === false ? { inAdminPool: false } : {}),
         ...(e.enabled === false ? { enabled: false } : {}),
       }));
+
+    // One number = one "Charge for calls" choice (billing decides by number)
+    const tickByTel = new Map();
+    for (const e of cleaned) {
+      const tel = e.PBX_TELEPHONE.replace(/\D/g, "");
+      if (tickByTel.has(tel) && tickByTel.get(tel).chargeCalls !== e.chargeCalls) {
+        return res.status(400).json({
+          error: `Extensions ${tickByTel.get(tel).extensionNumber} and ${e.extensionNumber} use the same number, so "Charge for calls" must be the same on both.`,
+        });
+      }
+      tickByTel.set(tel, e);
+    }
+
+    // ── Charge: activation + first month ─────────────────────────────────────
+    // Whenever superadmin ticks "Charge" on a number (new or existing), charge it — the tick
+    // is explicit. The form labels it "Charge again" when the number was charged before.
+    // Activation = monthly price for now.
+    const chargeTels = new Set(
+      extensions
+        .filter((e) => e.chargeOnAdd === true && e.PBX_TELEPHONE)
+        .map((e) => String(e.PBX_TELEPHONE).trim())
+    );
+    const toCharge = cleaned.filter((e) => chargeTels.has(e.PBX_TELEPHONE) && e.monthlyPrice > 0);
+    const chargeTotal = Number(toCharge.reduce((sum, e) => sum + e.monthlyPrice * 2, 0).toFixed(2));
+    // TEMP DEBUG (local only) — remove after the charge investigation
+    if (!process.env.AWS_LAMBDA_FUNCTION_NAME) {
+      try {
+        require("fs").appendFileSync("/private/tmp/claude-501/-Users-developer-Documents-GitHub-voycellcallcenter/1a1708e2-90a5-4164-8a62-f68127d18602/scratchpad/ext-debug.log",
+          JSON.stringify({
+            at: new Date().toISOString(), userId: req.params.userId,
+            received: extensions.map((e) => ({ ext: e.extensionNumber, tel: e.PBX_TELEPHONE, monthlyPrice: e.monthlyPrice, chargeOnAdd: e.chargeOnAdd,
+              prevCharged: !!prevByTel.get(String(e.PBX_TELEPHONE || "").trim())?.initialChargeAt })),
+            toCharge: toCharge.map((e) => e.PBX_TELEPHONE), chargeTotal,
+          }) + "\n");
+      } catch (_) { /* debug only */ }
+    }
+    let chargeMethod = null; // "credits" | "card"
+    if (chargeTotal > 0) {
+      // Credits first when they cover the full amount, else the saved card. Always invoiced.
+      const { chargeCreditsOrCard } = require("../creditsController");
+      const nums = toCharge.map((e) => `+${e.PBX_TELEPHONE}`).join(", ");
+      const pay = await chargeCreditsOrCard(
+        req.params.userId,
+        chargeTotal,
+        `Number activation + first month: ${nums}`,
+        { label: "NUMBER_ACTIVATION", invoiceType: "Number Activation" }
+      );
+      // TEMP DEBUG (local only) — remove after the charge investigation
+      if (!process.env.AWS_LAMBDA_FUNCTION_NAME) {
+        try {
+          require("fs").appendFileSync("/private/tmp/claude-501/-Users-developer-Documents-GitHub-voycellcallcenter/1a1708e2-90a5-4164-8a62-f68127d18602/scratchpad/ext-debug.log",
+            JSON.stringify({ at: new Date().toISOString(), payResult: pay }) + "\n");
+        } catch (_) { /* debug only */ }
+      }
+      if (!pay.paid) {
+        const bal = (await User.findById(req.params.userId).select("creditBalance").lean())?.creditBalance || 0;
+        return res.status(402).json({
+          error: `Could not charge $${chargeTotal.toFixed(2)} for activation + first month. Credits $${bal.toFixed(2)} are not enough and card payment failed: ${pay.reason}. Extensions were not saved.`,
+        });
+      }
+      chargeMethod = pay.method;
+      const DIDTransaction = require("../../models/DIDTransaction");
+      const now = new Date();
+      for (const e of toCharge) {
+        const amount = Number((e.monthlyPrice * 2).toFixed(2));
+        e.initialChargeAt = now;
+        e.initialChargeAmount = amount;
+        await DIDTransaction.create({
+          userId:      req.params.userId,
+          type:        "number_purchase",
+          amount,
+          description: `Number +${e.PBX_TELEPHONE} added by admin: activation $${e.monthlyPrice.toFixed(2)} + first month $${e.monthlyPrice.toFixed(2)} (paid by ${chargeMethod === "card" ? "card" : "credits"})`,
+          number:      e.PBX_TELEPHONE,
+          status:      "completed",
+          invoiceId:   pay.invoiceId || null,
+        });
+      }
+    }
 
     // Find which extensions are being removed (track both extensionNumber and PBX_TELEPHONE)
     const existing = await User.findById(req.params.userId).select("assignedExtensions");
@@ -1809,12 +1987,52 @@ exports.setCompanyExtensions = async (req, res) => {
     const removedNums = removedExts.map((e) => String(e.extensionNumber));
     const removedTels = removedExts.map((e) => String(e.PBX_TELEPHONE)).filter(Boolean);
 
+    // The main extension (PBXDetails) follows its pool entry to that entry's device, so one
+    // user never holds the same number on two devices. Saved together with the pool.
+    const pbxSet = {};
+    const pbx = before?.PBXDetails;
+    const pbxEntry = pbx?.PBX_EXTENSION_NUMBER
+      ? cleaned.find((e) => e.extensionNumber === String(pbx.PBX_EXTENSION_NUMBER).trim())
+      : null;
+    if (pbxEntry?.assignedDeviceId && String(pbx.assignedDeviceId) !== String(pbxEntry.assignedDeviceId)) {
+      const deviceOwner = await User.findOne(
+        { role: "superadmin", "PBXDevices.deviceId": pbxEntry.assignedDeviceId },
+        { PBXDevices: 1 }
+      ).lean();
+      const device = (deviceOwner?.PBXDevices || []).find(
+        (d) => String(d.deviceId) === String(pbxEntry.assignedDeviceId)
+      );
+      if (device) {
+        pbxSet["PBXDetails.assignedDeviceId"]   = device.deviceId;
+        pbxSet["PBXDetails.PBX_BASE_URL"]       = device.PBX_BASE_URL;
+        pbxSet["PBXDetails.PBX_USERNAME"]       = device.PBX_USERNAME;
+        pbxSet["PBXDetails.PBX_PASSWORD"]       = device.PBX_PASSWORD;
+        pbxSet["PBXDetails.PBX_SDK_ACCESS_ID"]  = device.PBX_SDK_ACCESS_ID;
+        pbxSet["PBXDetails.PBX_SDK_ACCESS_KEY"] = device.PBX_SDK_ACCESS_KEY;
+        pbxSet["PBXDetails.PBX_USER_AGENT"]     = device.PBX_USER_AGENT;
+      }
+    }
+
     const user = await User.findByIdAndUpdate(
       req.params.userId,
-      { $set: { assignedExtensions: cleaned } },
+      { $set: { assignedExtensions: cleaned, ...pbxSet } },
       { new: true, select: "assignedExtensions" }
     );
     if (!user) return res.status(404).json({ error: "User not found" });
+
+    // Agents holding a copy of the same number follow the superadmin's prices and "Charge for calls"
+    const chargeOps = cleaned.map((e) => ({
+      updateMany: {
+        filter: { createdByWhichCompanyAdmin: req.params.userId, "assignedExtensions.PBX_TELEPHONE": e.PBX_TELEPHONE },
+        update: { $set: {
+          "assignedExtensions.$[x].chargeCalls":   e.chargeCalls,
+          "assignedExtensions.$[x].perMinuteRate": e.perMinuteRate,
+          "assignedExtensions.$[x].monthlyPrice":  e.monthlyPrice,
+        } },
+        arrayFilters: [{ "x.PBX_TELEPHONE": e.PBX_TELEPHONE }],
+      },
+    }));
+    if (chargeOps.length) await User.bulkWrite(chargeOps);
 
     // Cascade removal to all agents belonging to this company
     if (removedNums.length > 0) {
@@ -1853,7 +2071,10 @@ exports.setCompanyExtensions = async (req, res) => {
       }
     }
 
-    res.json({ extensions: user.assignedExtensions });
+    // Create / drop renewal records for added / removed numbers and book their schedules
+    await require("../../services/numberRenewalService").refreshCompanyRenewals(req.params.userId);
+
+    res.json({ extensions: user.assignedExtensions, charged: chargeTotal, chargeMethod });
   } catch (err) {
     console.error("setCompanyExtensions error:", err);
     res.status(500).json({ error: "Failed to update extensions" });
@@ -1879,6 +2100,28 @@ exports.setCallerPreferences = async (req, res) => {
   } catch (err) {
     console.error("setCallerPreferences error:", err);
     res.status(500).json({ error: "Failed to update caller preferences" });
+  }
+};
+
+// PUT /superAdmin/companies/:userId/test-account
+// Body: { isTestAccount: boolean }
+// Internal test company: phone-number renewals are never charged (call charges still apply).
+exports.setCompanyTestAccount = async (req, res) => {
+  try {
+    const { isTestAccount } = req.body;
+    if (typeof isTestAccount !== "boolean") {
+      return res.status(400).json({ error: "isTestAccount must be a boolean" });
+    }
+    const user = await User.findOneAndUpdate(
+      { _id: req.params.userId, role: "companyAdmin" },
+      { $set: { isTestAccount } },
+      { new: true, select: "_id email isTestAccount" }
+    );
+    if (!user) return res.status(404).json({ error: "Company admin not found" });
+    return res.json({ status: "success", isTestAccount: user.isTestAccount });
+  } catch (err) {
+    console.error("setCompanyTestAccount error:", err);
+    return res.status(500).json({ error: "Failed to update test account setting" });
   }
 };
 

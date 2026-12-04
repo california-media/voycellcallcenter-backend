@@ -24,6 +24,7 @@ const callHistorySchema = new mongoose.Schema(
       type: String,
       required: true,
     },
+    deviceId: { type: String, default: null }, // PBX device the call was recorded on
     extensionPhone: { type: String, default: null },
 
     // Yeastar CDR fields
@@ -61,8 +62,9 @@ const callHistorySchema = new mongoose.Schema(
 callHistorySchema.index({ userId: 1, startTimeParsed: 1 });
 // Standalone index so queries filtering only by userId (e.g. count queries) are fast too.
 callHistorySchema.index({ userId: 1 });
-// Unique per PBX device — two different PBX systems can have the same integer call ID
-callHistorySchema.index({ yeastarId: 1, extensionNumber: 1 }, { unique: true });
+// Unique per PBX device — Yeastar numbers calls separately on each device, so the same
+// call ID + extension number can legitimately exist on two devices
+callHistorySchema.index({ deviceId: 1, yeastarId: 1, extensionNumber: 1 }, { unique: true });
 
 // ── Pre-save hook ─────────────────────────────────────────────────────────────
 // Automatically populates startTimeParsed whenever a record is created or updated.

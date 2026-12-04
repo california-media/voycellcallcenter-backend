@@ -150,6 +150,50 @@ const ensureWabaSessionTimeoutSchedule = async () => {
   }
 };
 
+// ── Phone-number renewal: one-time schedule per number ───────────────────────
+// No polling. Each renewal record gets ONE "at()" schedule for the next moment it needs
+// attention (5-day warning, the charge, a stopped-number retry, or release after grace).
+// When it fires, the Lambda handles that company and books the next one.
+const numberRenewalScheduleName = (recordId) => `nr-${recordId}`;
+
+// Time the schedule is booked for: at() must be in the future (at least 2 min ahead), and it
+// takes whole seconds only, so round UP — cutting the milliseconds would fire it before `at`,
+// when the run finds nothing due yet.
+const numberRenewalScheduleTime = (at, nowMs = Date.now()) =>
+  new Date(Math.ceil(Math.max(new Date(at).getTime(), nowMs + 2 * 60 * 1000) / 1000) * 1000);
+
+const setNumberRenewalSchedule = async ({ recordId, companyAdminId, at }) => {
+  const when = numberRenewalScheduleTime(at);
+  const params = {
+    Name: numberRenewalScheduleName(recordId),
+    GroupName: "default",
+    ScheduleExpression: `at(${when.toISOString().slice(0, 19)})`,
+    ScheduleExpressionTimezone: "UTC",
+    FlexibleTimeWindow: { Mode: "OFF" },
+    ActionAfterCompletion: "DELETE",
+    Target: {
+      Arn: process.env.SCHEDULE_LAMBDA_ARN,
+      RoleArn: process.env.SCHEDULER_ROLE_ARN,
+      Input: JSON.stringify({ type: "NUMBER_RENEWAL", companyAdminId: String(companyAdminId) }),
+    },
+  };
+  try {
+    await client.send(new CreateScheduleCommand(params));
+  } catch (err) {
+    if (err.name !== "ConflictException") throw err;
+    await client.send(new UpdateScheduleCommand(params));
+  }
+  return when;
+};
+
+const deleteNumberRenewalSchedule = async (recordId) => {
+  try {
+    await client.send(new DeleteScheduleCommand({ Name: numberRenewalScheduleName(recordId), GroupName: "default" }));
+  } catch (err) {
+    if (err.name !== "ResourceNotFoundException") throw err;
+  }
+};
+
 // ── Drip node schedules ───────────────────────────────────────────────────────
 
 const createDripSchedule = async ({ scheduleName, scheduleTime, sessionId, nodeId, eventType = "WABA_DRIP_EXECUTE" }) => {
@@ -186,6 +230,9 @@ module.exports = {
   createEmailBatchSchedule,
   deleteEmailBatchSchedule,
   ensureWabaSessionTimeoutSchedule,
+  setNumberRenewalSchedule,
+  deleteNumberRenewalSchedule,
+  numberRenewalScheduleTime,
   createDripSchedule,
   deleteDripSchedule,
 };

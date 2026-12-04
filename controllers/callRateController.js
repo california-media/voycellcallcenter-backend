@@ -1,5 +1,6 @@
-const CallRate       = require("../models/CallRate");
-const CallRateConfig = require("../models/CallRateConfig");
+const CallRate          = require("../models/CallRate");
+const CallRateConfig    = require("../models/CallRateConfig");
+const DIDLogicSettings  = require("../models/DIDLogicSettings");
 const XLSX           = require("xlsx");
 
 // ── XLSX parser ───────────────────────────────────────────────────────────────
@@ -93,6 +94,12 @@ exports.updateConfig = async (req, res) => {
       { key: "global" },
       { $set: { commission: Number(commission) } },
       { upsert: true, new: true }
+    );
+    // Keep DID Settings Call Margin in sync
+    await DIDLogicSettings.findOneAndUpdate(
+      { key: "global" },
+      { $set: { callMarginPercent: Number(commission) } },
+      { upsert: true }
     );
     res.json({ success: true, commission: cfg.commission, message: "Commission updated." });
   } catch (err) {

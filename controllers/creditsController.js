@@ -69,6 +69,91 @@ const autoRechargeIfNeeded = async (userId) => {
   });
 };
 
+// ── Charge the user's default saved card for a one-off amount ────────────────
+// Same Stripe flow as auto-recharge (invoice → finalize → pay with default card).
+// Does NOT touch creditBalance. Returns { paid: true, invoiceId } or { paid: false, reason }.
+const chargeDefaultCard = async (userId, amount, description, label = "ONE_OFF_CHARGE", invoiceType = null) => {
+  const user = await User.findById(userId).select("stripeCustomerId");
+  if (!user?.stripeCustomerId) return { paid: false, reason: "No card on file" };
+
+  const customer  = await stripeService.retrieveCustomer(user.stripeCustomerId);
+  const defaultPm = customer?.invoice_settings?.default_payment_method;
+  if (!defaultPm) return { paid: false, reason: "No default card on file" };
+  const paymentMethodId = typeof defaultPm === "string" ? defaultPm : defaultPm.id;
+  const amountCents     = Math.round(amount * 100);
+
+  const stripeInvoice = await stripeService.stripe.invoices.create({
+    customer:                       customer.id,
+    auto_advance:                   false,
+    pending_invoice_items_behavior: "exclude",
+    currency:                       "usd",
+  });
+  await stripeService.stripe.invoiceItems.create({
+    customer:    customer.id,
+    invoice:     stripeInvoice.id,
+    amount:      amountCents,
+    currency:    "usd",
+    description,
+  });
+  const finalizedInvoice = await stripeService.stripe.invoices.finalizeInvoice(stripeInvoice.id);
+
+  let paidInvoice = finalizedInvoice;
+  try {
+    if (finalizedInvoice.status !== "paid") {
+      paidInvoice = await stripeService.stripe.invoices.pay(finalizedInvoice.id, { payment_method: paymentMethodId });
+    }
+  } catch (err) {
+    // Card declined etc. — void the open invoice so it isn't retried/collected later
+    await stripeService.stripe.invoices.voidInvoice(finalizedInvoice.id).catch(() => {});
+    return { paid: false, reason: err.message || "Card payment failed" };
+  }
+  if (paidInvoice.status !== "paid") {
+    await stripeService.stripe.invoices.voidInvoice(paidInvoice.id).catch(() => {});
+    return { paid: false, reason: `Card payment ${paidInvoice.status}` };
+  }
+
+  const chargedCents = paidInvoice.amount_paid || paidInvoice.total || amountCents;
+  await Invoice.create({
+    userId,
+    stripeInvoiceId:  paidInvoice.id,
+    stripeChargeId:   paidInvoice.charge || null,
+    invoiceNumber:    paidInvoice.number || null,
+    amount:           chargedCents,
+    amountPaid:       chargedCents,
+    planAmount:       chargedCents,
+    currency:         paidInvoice.currency || "usd",
+    status:           "paid",
+    hostedInvoiceUrl: paidInvoice.hosted_invoice_url || null,
+    invoicePdf:       paidInvoice.invoice_pdf || null,
+    stripeCreatedAt:  new Date(),
+    couponCode:       label,
+    invoiceType,
+  });
+  return { paid: true, invoiceId: paidInvoice.id };
+};
+
+// ── Take a payment now: credits first, else the saved card ───────────────────
+// Credits are used only when they cover the full amount (atomic check-and-deduct) and show
+// in Billing as a credits deduction. Otherwise the full amount goes on the default card,
+// which creates a Stripe invoice.
+// Returns { paid: true, method: "credits"|"card", invoiceId } or { paid: false, reason }.
+const chargeCreditsOrCard = async (userId, amount, description, { label = "ONE_OFF_CHARGE", invoiceType = null } = {}) => {
+  const paidByCredits = await User.findOneAndUpdate(
+    { _id: userId, creditBalance: { $gte: amount } },
+    { $inc: { creditBalance: -amount } },
+    { new: true, select: "creditBalance" }
+  );
+  // Credits: shown in Billing as a credits deduction (no Stripe invoice)
+  if (paidByCredits) return { paid: true, method: "credits" };
+  try {
+    const r = await chargeDefaultCard(userId, amount, description, label, invoiceType);
+    if (r.paid) return { paid: true, method: "card", invoiceId: r.invoiceId };
+    return { paid: false, reason: r.reason || "Card payment failed" };
+  } catch (err) {
+    return { paid: false, reason: err.message || "Card payment failed" };
+  }
+};
+
 // ── GET /billing/credits ──────────────────────────────────────────────────────
 const getCredits = async (req, res) => {
   try {
@@ -202,4 +287,4 @@ const updateAutoRecharge = async (req, res) => {
   }
 };
 
-module.exports = { getCredits, purchaseCredits, updateAutoRecharge, autoRechargeIfNeeded };
+module.exports = { getCredits, purchaseCredits, updateAutoRecharge, autoRechargeIfNeeded, chargeDefaultCard, chargeCreditsOrCard };

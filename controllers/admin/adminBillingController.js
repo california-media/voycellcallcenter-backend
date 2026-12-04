@@ -140,4 +140,86 @@ const getCompanyInvoices = async (req, res) => {
   }
 };
 
-module.exports = { getAllCompaniesBilling, getCompanyInvoices };
+// GET /superAdmin/billing/stats
+const getBillingStats = async (req, res) => {
+  try {
+    const now = new Date();
+    const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
+    const startOfLastMonth = new Date(now.getFullYear(), now.getMonth() - 1, 1);
+    const endOfLastMonth = new Date(now.getFullYear(), now.getMonth(), 0, 23, 59, 59, 999);
+
+    const [statusCounts, revenueAgg, thisMonthAgg, lastMonthAgg] = await Promise.all([
+      User.aggregate([
+        { $match: { role: "companyAdmin" } },
+        { $group: { _id: "$planStatus", count: { $sum: 1 } } },
+      ]),
+      Invoice.aggregate([
+        { $match: { status: "paid" } },
+        { $group: { _id: null, total: { $sum: "$amountPaid" } } },
+      ]),
+      Invoice.aggregate([
+        { $match: { status: "paid", stripeCreatedAt: { $gte: startOfMonth } } },
+        { $group: { _id: null, total: { $sum: "$amountPaid" } } },
+      ]),
+      Invoice.aggregate([
+        { $match: { status: "paid", stripeCreatedAt: { $gte: startOfLastMonth, $lte: endOfLastMonth } } },
+        { $group: { _id: null, total: { $sum: "$amountPaid" } } },
+      ]),
+    ]);
+
+    const counts = {};
+    let totalCompanies = 0;
+    for (const row of statusCounts) {
+      counts[row._id || "none"] = row.count;
+      totalCompanies += row.count;
+    }
+
+    res.json({
+      success: true,
+      totalRevenue:    revenueAgg[0]?.total    || 0,
+      thisMonthRevenue: thisMonthAgg[0]?.total  || 0,
+      lastMonthRevenue: lastMonthAgg[0]?.total  || 0,
+      totalCompanies,
+      activeCount:   counts.active    || 0,
+      trialCount:    counts.trial     || 0,
+      pastDueCount:  counts.past_due  || 0,
+      cancelledCount: counts.cancelled || 0,
+      noneCount:     counts.none      || 0,
+    });
+  } catch (err) {
+    console.error("getBillingStats error:", err);
+    res.status(500).json({ success: false, message: "Server error" });
+  }
+};
+
+const markInvoicePaid = async (req, res) => {
+  try {
+    const { invoiceId, amountPaid } = req.body;
+    if (!invoiceId) {
+      return res.status(400).json({ success: false, message: "invoiceId is required" });
+    }
+
+    const invoice = await Invoice.findById(invoiceId);
+    if (!invoice) {
+      return res.status(404).json({ success: false, message: "Invoice not found" });
+    }
+
+    const paidCents = Math.round((parseFloat(amountPaid) || 0) * 100);
+    const newAmountPaid = (invoice.amountPaid || 0) + paidCents;
+    const due = invoice.amount || invoice.planAmount || 0;
+
+    invoice.amountPaid = newAmountPaid;
+    if (newAmountPaid >= due) {
+      invoice.status = "paid";
+    }
+    invoice.invoiceType = invoice.invoiceType || "Manual Payment";
+    await invoice.save();
+
+    return res.json({ success: true, invoice });
+  } catch (err) {
+    console.error("markInvoicePaid error:", err);
+    return res.status(500).json({ success: false, message: "Server error" });
+  }
+};
+
+module.exports = { getAllCompaniesBilling, getCompanyInvoices, getBillingStats, markInvoicePaid };

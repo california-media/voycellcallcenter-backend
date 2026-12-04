@@ -53,6 +53,9 @@ const invoiceSchema = new Schema(
     // Stripe charges a prorated amount (amountPaid) which differs from this; this is what users expect to see.
     seatFaceAmount: { type: Number, default: null },
 
+    // Credits applied from user's creditBalance at time of invoice creation (in cents)
+    creditDeductedCents: { type: Number, default: 0 },
+
     // Coupon applied
     couponCode: { type: String, default: null },
     discountAmount: { type: Number, default: 0 }, // in cents

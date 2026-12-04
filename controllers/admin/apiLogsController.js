@@ -202,6 +202,27 @@ const getDistinctRoutes = async (req, res) => {
   }
 };
 
+// GET /superAdmin/api-logs/users — distinct users who appear in logs
+const getDistinctUsers = async (req, res) => {
+  try {
+    const users = await ApiLog.aggregate([
+      { $match: { userId: { $exists: true, $ne: null } } },
+      {
+        $group: {
+          _id: "$userId",
+          userName:  { $max: "$userName" },
+          userEmail: { $max: "$userEmail" },
+          userRole:  { $max: "$userRole" },
+        },
+      },
+      { $sort: { userName: 1 } },
+    ]);
+    res.json({ success: true, users });
+  } catch (err) {
+    res.status(500).json({ success: false, message: "Failed to fetch users" });
+  }
+};
+
 // DELETE /superAdmin/api-logs/:logId
 const deleteApiLog = async (req, res) => {
   try {
@@ -236,4 +257,4 @@ const clearAllLogs = async (req, res) => {
   }
 };
 
-module.exports = { getApiLogs, getApiLogStats, getApiLogTimeSeries, getDistinctRoutes, deleteApiLog, deleteSelectedLogs, clearAllLogs };
+module.exports = { getApiLogs, getApiLogStats, getApiLogTimeSeries, getDistinctRoutes, getDistinctUsers, deleteApiLog, deleteSelectedLogs, clearAllLogs };

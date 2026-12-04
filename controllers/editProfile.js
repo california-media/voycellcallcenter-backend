@@ -8,12 +8,12 @@ const s3 = require("../utils/s3");
 
 
 // === Upload Image to S3 ===
-const uploadImageToS3 = async (file) => {
+const uploadImageToS3 = async (file, folder = "profileImages") => {
   //  const { AWS_BUCKET_NAME } = getConfig(); 
 
   const ext = path.extname(file.originalname);
   const name = path.basename(file.originalname, ext);
-  const fileName = `profileImages/${name}_${Date.now()}${ext}`;
+  const fileName = `${folder}/${name}_${Date.now()}${ext}`;
 
   const params = {
     // Bucket: process.env.AWS_BUCKET_NAME,
@@ -952,4 +952,68 @@ const updateContactStatuses = async (req, res) => {
   }
 };
 
-module.exports = { editProfile, updateContactStatuses, updateLeadStatuses };
+// === Company Logo (companyAdmin only) ===
+// PUT  /companyLogo  (multipart, field "companyLogo") → upload/replace
+// DELETE /companyLogo → remove (sidebar falls back to Voycell logo)
+const uploadCompanyLogo = async (req, res) => {
+  try {
+    if (!req.file) {
+      return res.status(400).json({ status: "error", message: "No logo file provided" });
+    }
+
+    const user = await User.findById(req.user._id).select("companyLogoURL");
+    if (!user) {
+      return res.status(404).json({ status: "error", message: "User not found" });
+    }
+
+    const oldLogo = user.companyLogoURL;
+    const newLogo = await uploadImageToS3(req.file, "companyLogos");
+
+    user.companyLogoURL = newLogo;
+    await user.save();
+
+    // Delete old file only after the new one is saved, so a failed upload never leaves the company logo-less
+    if (oldLogo) await deleteImageFromS3(oldLogo);
+
+    return res.status(200).json({
+      status: "success",
+      message: "Company logo updated",
+      data: { companyLogoURL: user.companyLogoURL },
+    });
+  } catch (error) {
+    console.error("uploadCompanyLogo error:", error.message);
+    return res.status(500).json({ status: "error", message: "Failed to upload company logo" });
+  }
+};
+
+const removeCompanyLogo = async (req, res) => {
+  try {
+    const user = await User.findById(req.user._id).select("companyLogoURL");
+    if (!user) {
+      return res.status(404).json({ status: "error", message: "User not found" });
+    }
+
+    const oldLogo = user.companyLogoURL;
+    user.companyLogoURL = "";
+    await user.save();
+
+    if (oldLogo) await deleteImageFromS3(oldLogo);
+
+    return res.status(200).json({
+      status: "success",
+      message: "Company logo removed",
+      data: { companyLogoURL: "" },
+    });
+  } catch (error) {
+    console.error("removeCompanyLogo error:", error.message);
+    return res.status(500).json({ status: "error", message: "Failed to remove company logo" });
+  }
+};
+
+module.exports = {
+  editProfile,
+  updateContactStatuses,
+  updateLeadStatuses,
+  uploadCompanyLogo,
+  removeCompanyLogo,
+};

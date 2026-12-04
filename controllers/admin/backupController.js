@@ -2,6 +2,7 @@ const mongoose = require("mongoose");
 const archiver = require("archiver");
 const { EJSON } = require("bson");
 const { execFile, execSync } = require("child_process");
+const { PassThrough } = require("stream");
 const path = require("path");
 const os = require("os");
 const fs = require("fs");
@@ -51,7 +52,7 @@ const downloadBackup = async (req, res) => {
       "Content-Disposition": `attachment; filename="${filename}"`,
     });
 
-    const archive = archiver("zip", { zlib: { level: 9 } });
+    const archive = archiver("zip", { zlib: { level: 1 } });
     archive.on("error", (err) => { throw err; });
     archive.pipe(res);
 
@@ -61,11 +62,17 @@ const downloadBackup = async (req, res) => {
       .filter((name) => !EXCLUDE_COLLECTIONS.includes(name.toLowerCase()));
 
     for (const name of collectionNames) {
-      const docs = [];
+      const pt = new PassThrough();
+      archive.append(pt, { name: `${name}.json` });
+      let first = true;
+      pt.write("[\n");
       for await (const doc of db.collection(name).find({})) {
-        docs.push(doc);
+        if (!first) pt.write(",\n");
+        pt.write(EJSON.stringify(doc, { relaxed: false }));
+        first = false;
       }
-      archive.append(toEJSON(docs), { name: `${name}.json` });
+      pt.write("\n]");
+      pt.end();
     }
 
     archive.append(generateRestoreScript(collectionNames), { name: "restore.sh" });

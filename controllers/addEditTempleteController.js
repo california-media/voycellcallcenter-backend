@@ -158,6 +158,13 @@ const addEditTemplate = async (req, res) => {
     // ✅ SAVE USER
     await user.save();
 
+    const action = template_id ? "EDIT" : "ADD";
+    if (templateType === "email") {
+      console.log(`[template] ${action} email template — userId=${userId} templateId=${updatedTemplate?.emailTemplate_id} title="${updatedTemplate?.emailTemplateTitle}" subject="${updatedTemplate?.emailTemplateSubject}" bodyLength=${(updatedTemplate?.emailTemplateBody || "").length}`);
+    } else {
+      console.log(`[template] ${action} whatsapp template — userId=${userId} templateId=${updatedTemplate?.whatsappTemplate_id} title="${updatedTemplate?.whatsappTemplateTitle}"`);
+    }
+
     // ✅ FINAL RESPONSE
     return res.status(200).json({
       status: "success",

@@ -1,0 +1,11 @@
+const S = require("../number-release/_setup");
+const { check, done } = S;
+process.env.OPENAI_API_KEY = process.env.OPENAI_API_KEY || "fake";
+const ai = require("../../controllers/aiController");
+const res = { json() {}, status() { return this; } };
+ai.setCallTranscriptionOverrideHandler({ body: { extensionNumber: "1003", assignedDeviceId: "devA", action: "analyze" } }, res);
+check("other device does not consume it", ai.consumeTranscriptionOverride("1003", "devB") === null);
+check("same device consumes it", ai.consumeTranscriptionOverride("1003", "devA") === "analyze");
+ai.setCallTranscriptionOverrideHandler({ body: { extensionNumber: "1004", action: "skip" } }, res);
+check("no-device override still works", ai.consumeTranscriptionOverride("1004", "devA") === "skip");
+Promise.resolve(done()).then(() => process.exit(0));

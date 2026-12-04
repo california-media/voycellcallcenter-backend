@@ -467,8 +467,9 @@ exports.reassignExtension = async (req, res) => {
     const { fromAgentId, toAgentId, extension } = req.body;
     const companyAdminId = req.user._id;
 
-    const num    = String(extension?.PBX_TELEPHONE || "").trim();
-    const extNum = extension?.extensionNumber ? String(extension.extensionNumber).trim() : null;
+    // Request values only locate the entry; they are replaced by the stored entry's values below
+    let num    = String(extension?.PBX_TELEPHONE || "").trim();
+    let extNum = extension?.extensionNumber ? String(extension.extensionNumber).trim() : null;
 
     if (!num) {
       return res.status(400).json({ status: "error", message: "extension.PBX_TELEPHONE is required" });
@@ -484,6 +485,48 @@ exports.reassignExtension = async (req, res) => {
     const adminExtEntry = (adminDoc?.assignedExtensions || []).find(
       (e) => (extNum && e.extensionNumber === extNum) || e.PBX_TELEPHONE === num
     );
+
+    // ── Look the entry up on the server: this company's own data decides the extension and
+    // its device; the device sent by the client is ignored ──────────────────────────────────
+    const pbxAsEntry = (p) =>
+      p && ((extNum && p.PBX_EXTENSION_NUMBER === extNum) || (p.PBX_TELEPHONE && p.PBX_TELEPHONE === num))
+        ? { extensionNumber: p.PBX_EXTENSION_NUMBER, PBX_TELEPHONE: p.PBX_TELEPHONE, assignedDeviceId: p.assignedDeviceId, PBX_BASE_URL: p.PBX_BASE_URL }
+        : null;
+    const sourceAgentDoc = fromAgentId && String(fromAgentId) !== String(companyAdminId)
+      ? await User.findOne({ _id: fromAgentId, createdByWhichCompanyAdmin: companyAdminId, role: "user" })
+          .select("assignedExtensions PBXDetails").lean()
+      : null;
+    const sourceExtEntry = (sourceAgentDoc?.assignedExtensions || []).find(
+      (e) => (extNum && e.extensionNumber === extNum) || e.PBX_TELEPHONE === num
+    );
+    const adminPbxEntry = pbxAsEntry(adminDoc?.PBXDetails);
+    const serverEntry   = adminExtEntry || sourceExtEntry || adminPbxEntry || pbxAsEntry(sourceAgentDoc?.PBXDetails);
+    // The entry's own device, else (as before) the admin's main-extension device for the same extension
+    const useAdminPbxDevice = !serverEntry?.assignedDeviceId && !!adminPbxEntry?.assignedDeviceId;
+    const serverDeviceId = useAdminPbxDevice ? adminPbxEntry.assignedDeviceId : (serverEntry?.assignedDeviceId || null);
+    const serverBaseUrl  = (useAdminPbxDevice ? adminPbxEntry.PBX_BASE_URL : serverEntry?.PBX_BASE_URL) || null;
+    if (!serverEntry || !serverDeviceId) {
+      return res.status(400).json({ status: "error", message: `Device is required for extension ${extNum || num}.` });
+    }
+    extNum = serverEntry.extensionNumber ? String(serverEntry.extensionNumber).trim() : null;
+    num    = String(serverEntry.PBX_TELEPHONE || num).trim();
+
+    // Prices and "Charge for calls" come from the company's saved entry, never from the request
+    // (a crafted body could otherwise set a tiny per-minute rate or free calls)
+    const priced = adminExtEntry || sourceExtEntry || null;
+    const carriedMonthly  = Number(priced?.monthlyPrice) || 0;
+    const carriedPerMin   = Number(priced?.perMinuteRate) || 0;
+    const carriedCharge   = priced?.chargeCalls !== false;
+
+    // Carry the superadmin "added" date across moves (look it up before the source entry is removed)
+    let carriedAddedAt = adminExtEntry?.addedAt || null;
+    if (!carriedAddedAt) {
+      const holder = await User.findOne(
+        { createdByWhichCompanyAdmin: companyAdminId, "assignedExtensions.PBX_TELEPHONE": num },
+        { "assignedExtensions.$": 1 }
+      ).lean();
+      carriedAddedAt = holder?.assignedExtensions?.[0]?.addedAt || null;
+    }
 
     // ── Remove from source (agent or company admin) ───────────────────────────
     if (fromAgentId) {
@@ -582,20 +625,10 @@ exports.reassignExtension = async (req, res) => {
         },
       });
 
-      // If the extension entry has no assignedDeviceId (e.g. corrupted by old buildExtList
-      // saving PBXDetails with null deviceId), fall back to the admin's PBXDetails deviceId
-      // for the same extension so the Yeastar signature controller can find the device.
-      let resolvedDeviceId = extension?.assignedDeviceId || null;
-      let resolvedBaseUrl  = extension?.PBX_BASE_URL     || null;
-      if (!resolvedDeviceId) {
-        const adminDoc = await User.findById(companyAdminId).select("PBXDetails").lean();
-        const adminExtNum = adminDoc?.PBXDetails?.PBX_EXTENSION_NUMBER;
-        const adminTel    = adminDoc?.PBXDetails?.PBX_TELEPHONE;
-        if ((extNum && adminExtNum === extNum) || adminTel === num) {
-          resolvedDeviceId = adminDoc.PBXDetails.assignedDeviceId || null;
-          resolvedBaseUrl  = resolvedBaseUrl || adminDoc.PBXDetails.PBX_BASE_URL || null;
-        }
-      }
+      // Device resolved on the server above (the entry's own device, or the admin's PBXDetails
+      // device for the same extension when the entry has none, e.g. corrupted by old buildExtList)
+      const resolvedDeviceId = serverDeviceId;
+      const resolvedBaseUrl  = serverBaseUrl;
 
       const extEntry = {
         extensionNumber:  extNum || "",
@@ -604,6 +637,10 @@ exports.reassignExtension = async (req, res) => {
         assignedDeviceId: resolvedDeviceId,
         pbxType:          extension?.pbxType || "cloud",
         channels:         passedChannels,
+        monthlyPrice:     carriedMonthly,
+        perMinuteRate:    carriedPerMin,
+        chargeCalls:      carriedCharge,
+        addedAt:          carriedAddedAt,
       };
 
       const setOnAgent = isAddingAdmin ? {} : { extensionStatus: true };
@@ -647,10 +684,14 @@ exports.reassignExtension = async (req, res) => {
             assignedExtensions: {
               extensionNumber:  extNum || "",
               PBX_TELEPHONE:    num,
-              PBX_BASE_URL:     extension?.PBX_BASE_URL     || null,
-              assignedDeviceId: extension?.assignedDeviceId || null,
+              PBX_BASE_URL:     serverBaseUrl,
+              assignedDeviceId: serverDeviceId,
               pbxType:          extension?.pbxType          || "cloud",
               channels:         passedChannels,
+              monthlyPrice:     carriedMonthly,
+              perMinuteRate:    carriedPerMin,
+              chargeCalls:      carriedCharge,
+              addedAt:          carriedAddedAt,
             },
           },
         });

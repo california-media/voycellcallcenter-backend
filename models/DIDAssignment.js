@@ -14,8 +14,13 @@ const didAssignmentSchema = new Schema(
     channels:           { type: Number, default: 1 },   // max simultaneous calls
     marginPercent:      { type: Number, default: 0 },
     companyAdminId: { type: Schema.Types.ObjectId, ref: "User", default: null, index: true },
-    status: { type: String, enum: ["available", "assigned"], default: "available" },
+    // released = taken off a company for unpaid renewal; kept off sale until superadmin cancels it on DIDLogic
+    status: { type: String, enum: ["available", "assigned", "released"], default: "available" },
     assignedAt: { type: Date, default: null },
+    // Set when superadmin charged activation + first month on assign. The first monthly
+    // renewal is then at least one month after this date.
+    initialChargeAt:     { type: Date, default: null },
+    initialChargeAmount: { type: Number, default: 0 },
     // Agent assignment (optional — admin assigns a purchased number to one of their agents)
     assignedAgentId: { type: Schema.Types.ObjectId, ref: "User", default: null },
     assignedAgentAt: { type: Date, default: null },

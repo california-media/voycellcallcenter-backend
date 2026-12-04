@@ -26,6 +26,40 @@ function isRealDID(number) {
   return digits.length >= 7 && !/^0+$/.test(digits);
 }
 
+// Find the live-billing record for a CDR call.
+// - The SDK call id (live billing) and the Yeastar CDR id are different, so match by destination + time.
+// - Destination: the dialer stores it with country code (971542396200) while the CDR may
+//   have a local form (0542396200), so compare on the last 9 digits.
+// - startTime is in the PBX timezone (Dubai), not the server timezone.
+async function findLiveBillForCall({ companyAdminId, call_from, call_to, talk_time, startTime }) {
+  const callMoment = moment.tz(startTime, "MM/DD/YYYY HH:mm:ss", process.env.YEASTAR_TZ || "Asia/Dubai");
+  if (!callMoment.isValid()) return null;
+  const tail = normalizeDigits(call_to).replace(/^0+/, "").slice(-9);
+  if (tail.length < 6) return null;
+  const callDate = callMoment.toDate();
+  const candidates = await LiveCallBilling.find({
+    companyAdminId,
+    destination: { $regex: `${tail}$` },
+    // billed calls, or calls marked free at call time ("Charge for calls" off)
+    $or: [{ billedMinutes: { $gt: 0 } }, { free: true }],
+    createdAt: {
+      $gte: new Date(callDate.getTime() - 2 * 60 * 1000),                     // 2 min before start
+      $lte: new Date(callDate.getTime() + ((talk_time || 0) + 600) * 1000),   // end + 10 min buffer
+    },
+  }).lean();
+  // A free row only counts for a call from that same number (another agent's free call to the
+  // same destination must not cancel this call's billing)
+  const fromDigits = normalizeDigits(call_from || "");
+  const usable = candidates.filter((c) => !c.free || (fromDigits && normalizeDigits(c.didNumber || "") === fromDigits));
+  candidates.length = 0;
+  candidates.push(...usable);
+  if (!candidates.length) return null;
+  // Closest to the call start wins (avoids grabbing the next call to the same number)
+  candidates.sort((a, b) =>
+    Math.abs(new Date(a.createdAt) - callDate) - Math.abs(new Date(b.createdAt) - callDate));
+  return candidates[0];
+}
+
 async function calculateAndBill({ companyAdminId, userId, call_from, call_to, talk_time, yeastarId, startTime }) {
   if (!companyAdminId || !userId || !call_to || !talk_time) {
     return null;
@@ -38,19 +72,11 @@ async function calculateAndBill({ companyAdminId, userId, call_from, call_to, ta
     liveBill = await LiveCallBilling.findOne({ sdkCallId: yeastarId, companyAdminId }).lean();
   }
   if (!liveBill && startTime) {
-    const callMoment = moment(startTime, "MM/DD/YYYY HH:mm:ss");
-    if (callMoment.isValid()) {
-      const callDate = callMoment.toDate();
-      liveBill = await LiveCallBilling.findOne({
-        companyAdminId,
-        destination: normalizeDigits(call_to),
-        endedAt:     { $ne: null },
-        createdAt: {
-          $gte: new Date(callDate.getTime() - 2 * 60 * 1000),                     // 2 min before start
-          $lte: new Date(callDate.getTime() + (talk_time + 600) * 1000),           // end + 10 min buffer
-        },
-      }).sort({ createdAt: -1 }).lean();
-    }
+    liveBill = await findLiveBillForCall({ companyAdminId, call_from, call_to, talk_time, startTime });
+  }
+  // Free at call time ("Charge for calls" off) → never charge it afterwards
+  if (liveBill && liveBill.free) {
+    return null;
   }
   if (liveBill && liveBill.billedMinutes > 0) {
     return {
@@ -76,6 +102,13 @@ async function calculateAndBill({ companyAdminId, userId, call_from, call_to, ta
   const matchedDID = allCompanyDIDs.find(d => normalizeDigits(d.number) === callFromDigits) || null;
 
   if (!matchedDID) {
+    return null;
+  }
+
+  // Superadmin switched off call charges for this number → nothing to bill
+  // (lazy require: keeps this controller's load order unchanged)
+  const { chargesCallsFrom } = require("./liveBillingController");
+  if (!(await chargesCallsFrom(companyAdminId, matchedDID.number))) {
     return null;
   }
 
@@ -243,6 +276,16 @@ async function findRecord(details, allowedUserIds) {
   return lead || null;
 }
 
+// Records saved before device-awareness have no deviceId, so null/missing counts as a match,
+// but only this company's own: another company's old record must not hide this call.
+function findExistingCall({ yeastarId, extensionNumber, deviceId, companyUserIds }) {
+  return CallHistory.findOne({
+    yeastarId,
+    extensionNumber,
+    $or: [{ deviceId }, { deviceId: null, userId: { $in: companyUserIds || [] } }],
+  });
+}
+
 async function fetchAndStoreForAgent({ agent, companyAdminId, allowedCreatedByIds, TZ, encodedStart, encodedEnd, startTime, endTime }) {
   const agentId = agent._id;
   const performerName = `${agent.firstname} ${agent.lastname}`;
@@ -251,13 +294,7 @@ async function fetchAndStoreForAgent({ agent, companyAdminId, allowedCreatedById
     (e) => e.extensionNumber && e.assignedDeviceId
   );
 
-  console.log(`[CDR-FETCH] agent=${performerName} | assignedExtensions total=${(agent.assignedExtensions||[]).length} | valid (has ext+device)=${extensions.length}`);
-  (agent.assignedExtensions || []).forEach((e, i) => {
-    console.log(`[CDR-FETCH]   ext[${i}]: extensionNumber=${e.extensionNumber} assignedDeviceId=${e.assignedDeviceId} PBX_BASE_URL=${e.PBX_BASE_URL || "(none)"}`);
-  });
-
   if (!extensions.length) {
-    console.log(`[CDR-FETCH] agent=${performerName} → SKIPPED (no valid extensions)`);
     return 0;
   }
 
@@ -278,20 +315,16 @@ async function fetchAndStoreForAgent({ agent, companyAdminId, allowedCreatedById
           const tokenDoc = await YeastarToken.findOne({ deviceId: assignedDeviceId }).select("base_url").lean();
           baseUrl = tokenDoc?.base_url || null;
         }
-        console.log(`[CDR-FETCH]   deviceId=${deviceKey} → token=${token ? "OK" : "MISSING"} baseUrl=${baseUrl || "MISSING"}`);
         tokenCache[deviceKey] = { token, baseUrl };
       }
       const { token, baseUrl } = tokenCache[deviceKey];
 
       if (!baseUrl) {
-        console.log(`[CDR-FETCH]   ext=${extensionNumber} deviceId=${deviceKey} → SKIPPED (no baseUrl)`);
         continue;
       }
 
       const urlFrom = `${baseUrl}/cdr/search?access_token=${token}&call_from=${extensionNumber}&start_time=${encodedStart}&end_time=${encodedEnd}`;
       const urlTo   = `${baseUrl}/cdr/search?access_token=${token}&call_to=${extensionNumber}&start_time=${encodedStart}&end_time=${encodedEnd}`;
-
-      console.log(`[CDR-FETCH]   ext=${extensionNumber} → fetching CDR from baseUrl=${baseUrl}`);
 
       const [respFrom, respTo] = await Promise.all([
         axios.get(urlFrom, { httpsAgent }),
@@ -301,19 +334,16 @@ async function fetchAndStoreForAgent({ agent, companyAdminId, allowedCreatedById
       const fromList = Array.isArray(respFrom.data?.data) ? respFrom.data.data : [];
       const toList   = Array.isArray(respTo.data?.data)   ? respTo.data.data   : [];
 
-      console.log(`[CDR-FETCH]   ext=${extensionNumber} → from_calls=${fromList.length} to_calls=${toList.length}`);
-
       const extensionPhone = extEntry.PBX_TELEPHONE || null;
       [...fromList, ...toList].forEach((c) => {
         const callId = c.id ?? c.call_id;
         if (callId == null) return;
         const mapKey = `${deviceKey}:${callId}`;
         if (!callMap.has(mapKey)) {
-          callMap.set(mapKey, { call: c, callId: String(callId), extensionNumber, extensionPhone });
+          callMap.set(mapKey, { call: c, callId: String(callId), extensionNumber, extensionPhone, deviceId: deviceKey });
         }
       });
     } catch (extErr) {
-      console.log(`[CDR-FETCH]   ext=${extensionNumber} → ERROR: ${extErr.message}`);
     }
   }
 
@@ -330,14 +360,14 @@ async function fetchAndStoreForAgent({ agent, companyAdminId, allowedCreatedById
   const companyUser = await User.findById(companyAdminId).select("autoTranscribeEnabled");
   const autoTranscribeEnabled = !!companyUser?.autoTranscribeEnabled;
 
-  for (const { call, callId, extensionNumber, extensionPhone } of finalList) {
+  for (const { call, callId, extensionNumber, extensionPhone, deviceId } of finalList) {
     if (!callId) continue;
-    const exists = await CallHistory.findOne({ yeastarId: callId, extensionNumber });
+    const exists = await findExistingCall({ yeastarId: callId, extensionNumber, deviceId, companyUserIds: allowedCreatedByIds });
     if (exists) {
       skippedDuplicate++;
       if (exists.talk_time == null) {
         await CallHistory.updateOne(
-          { yeastarId: callId, extensionNumber },
+          { _id: exists._id },
           { $set: { talk_time: call.talk_duration ?? 0 } }
         );
       }
@@ -422,6 +452,7 @@ async function fetchAndStoreForAgent({ agent, companyAdminId, allowedCreatedById
       const dbPayload = {
         userId: agentId,
         extensionNumber:  extensionNumber,
+        deviceId:         deviceId,
         extensionPhone:   extensionPhone || null,
         yeastarId:        callId,
         call_from:        from_number,
@@ -446,7 +477,7 @@ async function fetchAndStoreForAgent({ agent, companyAdminId, allowedCreatedById
         inserted++;
 
         if (savedCall.record_file) {
-          const override = consumeTranscriptionOverride(extensionNumber);
+          const override = consumeTranscriptionOverride(extensionNumber, deviceId);
           const shouldAnalyze = override === "analyze" || (override !== "skip" && autoTranscribeEnabled);
           if (shouldAnalyze) {
             analyzeCall(savedCall._id, companyAdminId).catch((err) =>
@@ -506,6 +537,9 @@ async function fetchAndStoreForAgent({ agent, companyAdminId, allowedCreatedById
   return inserted;
 }
 
+// For tests: after-call (CDR) billing fallback
+exports._calculateAndBill = calculateAndBill;
+
 exports.fetchAndStoreCallHistory = async (req, res) => {
   try {
     const userId = req.user._id;
@@ -534,15 +568,6 @@ exports.fetchAndStoreCallHistory = async (req, res) => {
         (u) => (u.assignedExtensions || []).some(e => e.assignedDeviceId && e.extensionNumber)
       );
 
-      console.log(`[CDR-FETCH] companyAdmin=${userId} | total agents=${agents.length} | users with valid extensions=${usersToFetch.length}`);
-      [user, ...agents].forEach((u) => {
-        const exts = (u.assignedExtensions || []);
-        const validExts = exts.filter(e => e.assignedDeviceId && e.extensionNumber);
-        console.log(`[CDR-FETCH]   user=${u.firstname} ${u.lastname} (${u._id}) | assignedExtensions=${exts.length} valid=${validExts.length}`);
-        exts.forEach((e, i) => {
-          console.log(`[CDR-FETCH]     ext[${i}]: extensionNumber=${e.extensionNumber} assignedDeviceId=${e.assignedDeviceId} PBX_BASE_URL=${e.PBX_BASE_URL || "MISSING"}`);
-        });
-      });
 
       if (!usersToFetch.length) {
         return res.json({ status: "success", message: "No users with PBX extensions found", newInserted: 0 });
@@ -564,7 +589,6 @@ exports.fetchAndStoreCallHistory = async (req, res) => {
             endTime,
           });
         } catch (agentErr) {
-          console.log(`[CDR-FETCH] ERROR for user ${person.firstname} ${person.lastname}: ${agentErr.message}`);
         }
       }
 
@@ -932,15 +956,10 @@ exports.getCompanyCallHistory = async (req, res) => {
     const raw2010Outbound = await CallHistory.countDocuments({ extensionNumber: "2010", direction: "Outbound" });
     const raw2010Inbound  = await CallHistory.countDocuments({ extensionNumber: "2010", direction: "Inbound" });
     const raw2010UserId   = await CallHistory.distinct("userId", { extensionNumber: "2010" });
-    console.log(`[CDR-QUERY] ext=2010 in DB | total=${raw2010Count} internal=${raw2010Internal} outbound=${raw2010Outbound} inbound=${raw2010Inbound}`);
-    console.log(`[CDR-QUERY] ext=2010 userIds in DB: ${JSON.stringify(raw2010UserId)}`);
-    console.log(`[CDR-QUERY] allUserIds in query: ${JSON.stringify(allUserIds)}`);
-    console.log(`[CDR-QUERY] recordMatch: ${JSON.stringify(recordMatch)}`);
     // ---
 
     const recordResult = await CallHistory.aggregate(recordsPipeline);
     const aggregateTotal = recordResult[0]?.total?.[0]?.count || 0;
-    console.log(`[CDR-QUERY] aggregate returned total=${aggregateTotal} records (page size=${page_size})`);
 
     const callRecords = recordResult[0]?.records || [];
 
@@ -1646,38 +1665,67 @@ exports.getPhoneNumberCallHistory = async (req, res) => {
 
 exports.callRecordingDownload = async (req, res) => {
   try {
-    const userId = req.user._id;
-    const user = await User.findById(userId).select("PBXDetails");
+    const { record_file, callHistoryId } = req.body;
 
-    const assignedDeviceId = user?.PBXDetails?.assignedDeviceId;
+    if (!record_file) {
+      return res.status(400).json({ status: "error", message: "record_file is required" });
+    }
+
+    // Resolve which user's PBX device to use.
+    // If callHistoryId provided, use the call's actual agent (same as AI analysis).
+    // Fall back to the logged-in user.
+    let agentUserId = req.user._id;
+    let extensionNumber = null;
+    let callDeviceId = null; // the device the call was recorded on (null on old records)
+    if (callHistoryId) {
+      const callHistory = await CallHistory.findById(callHistoryId).select("userId extensionNumber deviceId").lean();
+      if (callHistory?.userId) {
+        agentUserId = callHistory.userId;
+        extensionNumber = callHistory.extensionNumber;
+      }
+      callDeviceId = callHistory?.deviceId || null;
+    }
+
+    const user = await User.findById(agentUserId).select("PBXDetails assignedExtensions");
+
+    // Match extension-specific device first, then top-level PBXDetails, then any extension
+    const extEntry = extensionNumber
+      ? (user?.assignedExtensions || []).find((e) => e.extensionNumber === String(extensionNumber) && e.assignedDeviceId)
+      : null;
+    const extWithDevice = extEntry || (user?.assignedExtensions || []).find((e) => e.assignedDeviceId);
+    // The call record's own device wins: the extension may have moved to another device since
+    const assignedDeviceId = callDeviceId || extEntry?.assignedDeviceId || user?.PBXDetails?.assignedDeviceId || extWithDevice?.assignedDeviceId;
 
     if (!assignedDeviceId) {
-      return res.status(400).json({
-        status: "error",
-        message: "User does not have an assigned PBX device",
-      });
+      return res.status(400).json({ status: "error", message: "User does not have an assigned PBX device" });
     }
 
     const token = await getDeviceToken(assignedDeviceId, "pbx");
 
-    const PBX_BASE_URL = user.PBXDetails.PBX_BASE_URL;
-
-    const { record_file } = req.body;
-
-    if (!record_file) {
-      return res.status(400).json({
-        status: "error",
-        message: "record_file is required",
-      });
+    // With the record's device, take that device's own base URL (below), not the user's current entry
+    let PBX_BASE_URL = callDeviceId
+      ? null
+      : (extEntry?.PBX_BASE_URL || user.PBXDetails?.PBX_BASE_URL || extWithDevice?.PBX_BASE_URL || null);
+    if (!PBX_BASE_URL) {
+      const tokenDoc = await YeastarToken.findOne({ deviceId: assignedDeviceId }).select("base_url").lean();
+      PBX_BASE_URL = tokenDoc?.base_url || null;
     }
 
-    // ---- STEP 1 ----
-    // Correct API URL based on your working Postman request
-    const url1 = `${PBX_BASE_URL}/recording/download?access_token=${token}&file=${encodeURIComponent(
-      record_file,
-    )}`;
+    if (!PBX_BASE_URL) {
+      return res.status(400).json({ status: "error", message: "No PBX base URL found for this device" });
+    }
 
-    const step1 = await axios.get(url1);
+
+    const url1 = `${PBX_BASE_URL}/recording/download?access_token=${token}&file=${encodeURIComponent(record_file)}`;
+
+    let step1;
+    try {
+      step1 = await axios.get(url1);
+    } catch (yeastarErr) {
+      console.error(`[recording] Yeastar step1 FAILED status=${yeastarErr.response?.status} data=`, yeastarErr.response?.data);
+      throw yeastarErr;
+    }
+
     if (!step1.data.download_resource_url) {
       return res.status(500).json({
         status: "error",
@@ -1696,7 +1744,6 @@ exports.callRecordingDownload = async (req, res) => {
     }
 
     const MEDIA_BASE_URL = getMediaBaseUrl(PBX_BASE_URL);
-
     const downloadPath = step1.data.download_resource_url;
     const url2 = `${MEDIA_BASE_URL}${downloadPath}?access_token=${token}`;
 
@@ -2536,3 +2583,5 @@ exports.incomingCallWebhook = async (req, res) => {
     });
   }
 };
+exports.findLiveBillForCall = findLiveBillForCall;
+exports.findExistingCall = findExistingCall;

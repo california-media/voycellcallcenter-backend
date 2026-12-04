@@ -1,4 +1,5 @@
-const DIDLogicSettings = require("../../models/DIDLogicSettings");
+const DIDLogicSettings  = require("../../models/DIDLogicSettings");
+const CallRateConfig    = require("../../models/CallRateConfig");
 const DIDAssignment = require("../../models/DIDAssignment");
 const User = require("../../models/userModel");
 const did = require("../../services/didlogicService");
@@ -22,8 +23,12 @@ const getSettings = async (req, res) => {
 
 const updateSettings = async (req, res) => {
   try {
-    const { apiToken, isTestMode, numberMarginPercent, activationMarginPercent, callMarginPercent } = req.body;
+    const { apiToken, isTestMode, numberMarginPercent, activationMarginPercent, callMarginPercent, renewalGraceDays } = req.body;
     const update = {};
+    // Days a number stays stopped (renewal unpaid) before it is taken off the company. Empty/null = never.
+    if (renewalGraceDays !== undefined) {
+      update.renewalGraceDays = renewalGraceDays === null || renewalGraceDays === "" ? null : Math.max(0, Number(renewalGraceDays));
+    }
     if (apiToken !== undefined) update.apiToken = apiToken;
     if (isTestMode !== undefined) update.isTestMode = !!isTestMode;
     if (numberMarginPercent !== undefined)     update.numberMarginPercent     = Number(numberMarginPercent);
@@ -35,6 +40,14 @@ const updateSettings = async (req, res) => {
       { $set: update },
       { upsert: true, new: true }
     );
+    // Keep Global Commission (Call Rates) in sync with Call Margin
+    if (callMarginPercent !== undefined) {
+      await CallRateConfig.findOneAndUpdate(
+        { key: "global" },
+        { $set: { commission: Number(callMarginPercent) } },
+        { upsert: true }
+      );
+    }
     res.json({ success: true, data: settings, message: "DIDLogic settings saved." });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
@@ -164,7 +177,12 @@ const assignNumberToCompany = async (req, res) => {
         assignedAt: null,
         assignedAgentId: null,
         assignedAgentAt: null,
+        initialChargeAt: null,
+        initialChargeAmount: 0,
       });
+      if (record.companyAdminId) {
+        await require("../../services/numberRenewalService").refreshCompanyRenewals(record.companyAdminId);
+      }
       return res.json({ success: true, message: `Number +${record.number} returned to inventory.` });
     }
 
@@ -172,17 +190,69 @@ const assignNumberToCompany = async (req, res) => {
       .select("firstname lastname email");
     if (!admin) return res.status(404).json({ success: false, message: "Company admin not found." });
 
+    // Optional: take activation + first month from the company right now
+    // (credits first, else saved card; always invoiced). Not charged → number not assigned.
+    const now = new Date();
+    let charge = null;
+    if (req.body.chargeNow === true) {
+      const monthly = Number(record.ourMonthlyPrice) || 0;
+      // Activation mirrors the monthly price when none is stored (same rule as My Numbers)
+      const activation = Number(record.ourActivationPrice) || monthly;
+      const total = Number((activation + monthly).toFixed(2));
+      if (total <= 0) {
+        return res.status(400).json({ success: false, message: `+${record.number} has no price set, so there is nothing to charge.` });
+      }
+      const { chargeCreditsOrCard } = require("../creditsController");
+      const pay = await chargeCreditsOrCard(
+        companyAdminId,
+        total,
+        `Number activation + first month: +${record.number}`,
+        { label: "NUMBER_ACTIVATION", invoiceType: "Number Activation" }
+      );
+      if (!pay.paid) {
+        const bal = (await User.findById(companyAdminId).select("creditBalance").lean())?.creditBalance || 0;
+        return res.status(402).json({
+          success: false,
+          message: `Could not charge $${total.toFixed(2)}. Credits $${bal.toFixed(2)} are not enough and card payment failed: ${pay.reason}. Number was not assigned.`,
+        });
+      }
+      const DIDTransaction = require("../../models/DIDTransaction");
+      await DIDTransaction.create({
+        userId: companyAdminId,
+        type: "number_purchase",
+        amount: total,
+        number: record.number,
+        didAssignmentId: record._id,
+        countryName: record.countryName || "",
+        description: `Number +${record.number} assigned by admin: activation $${activation.toFixed(2)} + first month $${monthly.toFixed(2)} (paid by ${pay.method === "card" ? "card" : "credits"})`,
+        status: "completed",
+        invoiceId: pay.invoiceId || null,
+      });
+      charge = { amount: total, method: pay.method, invoiceId: pay.invoiceId || null };
+    }
+
     await DIDAssignment.findByIdAndUpdate(id, {
       status: "assigned",
       companyAdminId,
-      assignedAt: new Date(),
+      assignedAt: now,
       assignedAgentId: null,
       assignedAgentAt: null,
+      initialChargeAt: charge ? now : null,
+      initialChargeAmount: charge ? charge.amount : 0,
     });
+    const renewal = require("../../services/numberRenewalService");
+    // Moved from another company → drop its record there; book the new company's renewal
+    if (record.companyAdminId && String(record.companyAdminId) !== String(companyAdminId)) {
+      await renewal.refreshCompanyRenewals(record.companyAdminId);
+    }
+    await renewal.refreshCompanyRenewals(companyAdminId);
 
     res.json({
       success: true,
-      message: `Number +${record.number} assigned to ${admin.firstname} ${admin.lastname}.`,
+      message: charge
+        ? `Number +${record.number} assigned to ${admin.firstname} ${admin.lastname}. Charged $${charge.amount.toFixed(2)} ${charge.method === "card" ? "to the card (Stripe invoice created)" : "from credits"}.`
+        : `Number +${record.number} assigned to ${admin.firstname} ${admin.lastname}.`,
+      charge,
     });
   } catch (err) {
     console.error("assignNumberToCompany error:", err.message);

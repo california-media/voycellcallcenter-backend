@@ -220,6 +220,20 @@ const userSchema = new Schema(
       default: "offline",
     },
 
+    // Live agent presence (agent-status feature). Separate from the legacy agentStatus above.
+    presence: {
+      // available | offline | a company status key (see agentStatuses); validated in agentStatusService
+      status: { type: String, default: "offline" },
+      statusLabel: { type: String, default: null }, // snapshot of a company status name, used if it is deleted later
+      statusColor: { type: String, default: null },
+      statusSince: { type: Date },
+      setBy: { type: mongoose.Schema.Types.ObjectId, ref: "User" },
+      offlineReason: { type: String, enum: ["manual", "manager", "auto", null], default: null },
+      lastSeenAt: { type: Date },
+      onCall: { type: Boolean, default: false },
+      onCallSince: { type: Date },
+    },
+
     currentCallId: {
       type: String,
       default: null,
@@ -279,6 +293,9 @@ const userSchema = new Schema(
       threshold: { type: Number,  default: 5   },    // recharge when balance < threshold ($)
       amount:    { type: Number,  default: 100  },   // amount to top-up ($)
     },
+    // Internal test company (set by superadmin): number renewals are never charged.
+    // Call charges still apply.
+    isTestAccount: { type: Boolean, default: false },
 
     // ─── Stripe / Plan fields ──────────────────────────────────────────────────
     stripeCustomerId: { type: String, default: null },
@@ -471,6 +488,12 @@ const userSchema = new Schema(
         nickname:         { type: String, default: null }, // friendly label set by company admin
         pbxType:          { type: String, enum: ["local", "cloud"], default: "cloud" }, // local = on-premise device, cloud = hosted PBX
         channels:         { type: Number, default: 1 }, // max concurrent agents (cloud only; local always 1)
+        monthlyPrice:     { type: Number, default: 0 }, // monthly charge shown to company admin (set by superadmin)
+        addedAt:          { type: Date, default: null }, // when superadmin added this number to the company
+        initialChargeAt:  { type: Date, default: null }, // when activation + first month was deducted (null = not charged)
+        initialChargeAmount: { type: Number, default: 0 },
+        perMinuteRate:    { type: Number, default: 0 }, // flat $/min for calls from this number; 0 = use destination rate table
+        chargeCalls:      { type: Boolean, default: true }, // false = outgoing calls from this number are free (set by superadmin)
         inAdminPool:      { type: Boolean, default: true }, // false = admin removed themselves from this multi-channel ext
         enabled:          { type: Boolean, default: true }, // false = disabled by admin/superadmin; hidden from dialer
         _id: false,
@@ -820,6 +843,12 @@ const userSchema = new Schema(
       type: String,
     },
 
+    // Company branding logo (companyAdmin only). Shown top-left for the admin and their agents.
+    companyLogoURL: {
+      type: String,
+      default: "",
+    },
+
     referralCode: {
       type: String,
       unique: true,
@@ -862,6 +891,19 @@ const userSchema = new Schema(
     },
 
     // Contact Statuses for this user/company
+    // Company-defined agent statuses (companyAdmin doc only). Unset = default Break + Lunch.
+    agentStatuses: {
+      type: [
+        {
+          _id: false,
+          key: { type: String, required: true, trim: true },
+          label: { type: String, required: true, trim: true },
+          color: { type: String, required: true, trim: true },
+        },
+      ],
+      default: undefined,
+    },
+
     contactStatuses: {
       type: [
         {

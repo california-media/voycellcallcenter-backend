@@ -1,6 +1,7 @@
 const axios = require("axios");
 const User = require("../models/userModel");
 const getDeviceToken = require("../services/yeastarTokenService").getDeviceToken;
+const { extensionDevicesOf } = require("../services/extensionOwnership");
 const moment = require("moment");
 
 /**
@@ -99,14 +100,19 @@ async function getYeastarLoginSignature(req, res) {
       }
     }
 
+    // The fallbacks below only try devices on which THIS user holds this extension number:
+    // the same number can belong to another company on another device.
+    const ownDevices = new Set(extensionDevicesOf(user, extensionNumber));
+
     if (!deviceId) {
-      // Fallback 3: try every registered PBX device — use the first one that can actually
-      // sign for this extension. Return immediately with the working signature to avoid
+      // Fallback 3: try this user's own devices for this extension — use the first one that can
+      // actually sign for this extension. Return immediately with the working signature to avoid
       // a second sign call (which can fail with 10004 on some PBX setups).
       const superAdmins = await User.find({ role: "superadmin" }).select("PBXDevices").lean();
       for (const sa of superAdmins) {
         for (const dev of (sa.PBXDevices || [])) {
           if (!dev.PBX_BASE_URL || !dev.deviceId) continue;
+          if (!ownDevices.has(dev.deviceId.toString())) continue; // only this user's own devices for this number
           try {
             const testToken = await getDeviceToken(dev.deviceId.toString(), "sdk");
             const testRes   = await axios.post(
@@ -185,12 +191,14 @@ async function getYeastarLoginSignature(req, res) {
 
     const signData = signResponse.data;
     if (signData.errcode !== 0) {
-      // Primary device failed even after token refresh — try every registered PBX device
+      // Primary device failed even after token refresh — try this user's other devices for
+      // this extension (if any); otherwise this device's error is returned below
       const superAdmins2 = await User.find({ role: "superadmin" }).select("PBXDevices").lean();
       for (const sa of superAdmins2) {
         for (const dev of (sa.PBXDevices || [])) {
           if (!dev.PBX_BASE_URL || !dev.deviceId) continue;
           if (dev.deviceId.toString() === (deviceId || "").toString()) continue; // already tried
+          if (!ownDevices.has(dev.deviceId.toString())) continue; // only this user's own devices for this number
           try {
             const testToken = await getDeviceToken(dev.deviceId.toString(), "sdk");
             const testRes = await axios.post(

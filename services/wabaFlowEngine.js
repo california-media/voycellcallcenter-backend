@@ -197,12 +197,16 @@ const executeActionNode = async (node, session, flow) => {
     if (!tagId) return;
     const Model = await resolveContactModel(session.contactPhone, session.companyAdmin);
     if (Model) {
-      // Filter by tag_id not present — $addToSet matches on full object equality so duplicates slip through
+      // Cast to ObjectId so $ne comparison works — node.data.tagId is a string after JSON serialization
+      // but tags.tag_id in the DB is an ObjectId; string vs ObjectId always evaluates as not-equal,
+      // which would cause the guard to never fire and duplicates to accumulate on repeated runs.
+      let tagObjId;
+      try { tagObjId = new mongoose.Types.ObjectId(tagId); } catch { tagObjId = tagId; }
       await Model.model.findOneAndUpdate(
-        { _id: Model.recordId, "tags.tag_id": { $ne: tagId } },
+        { _id: Model.recordId, "tags.tag_id": { $ne: tagObjId } },
         {
           $push: {
-            tags: { tag_id: tagId, tag: tagName || "", emoji: "🏷️", order: 0, globalOrder: 0 },
+            tags: { tag_id: tagObjId, tag: tagName || "", emoji: "🏷️", order: 0, globalOrder: 0 },
             activities: { action: "Added to group", type: "whatsapp", title: `Added to group "${tagName || tagId}"`, description: `Via automation flow: ${flow?.name || "automation"}`, timestamp: new Date() },
           },
         }
@@ -305,6 +309,114 @@ const executeActionNode = async (node, session, flow) => {
     } catch (e) {
       console.error(`[flowEngine] sendEmail FAILED — provider=${emailProvider} to=${recipient} error:`, e.message);
     }
+    return;
+  }
+
+  if (node.type === "scheduleMeeting") {
+    const {
+      title = "Meeting",
+      description = "",
+      dateVar = "demo_date",
+      duration = 60,
+      provider = "google",
+      timezone = "UTC",
+      meetLinkVar = "meetLink",
+      meetTimeVar = "meetTime",
+    } = d;
+
+    console.log(`[flowEngine] scheduleMeeting node hit — provider=${provider} dateVar=${dateVar}`);
+
+    const smVars = await buildVariablesMap(session);
+    const rawDate = smVars[dateVar] || "";
+    const resolvedTitle = resolveVariables(title, smVars);
+    const resolvedDesc  = resolveVariables(description, smVars);
+
+    if (!rawDate) {
+      console.warn(`[flowEngine] scheduleMeeting skipped — variable {{${dateVar}}} is empty`);
+      return;
+    }
+
+    const chrono = require("chrono-node");
+    const _tzNow = new Date();
+    const _utcMs = new Date(_tzNow.toLocaleString("en-US", { timeZone: "UTC" })).getTime();
+    const _tzMs  = new Date(_tzNow.toLocaleString("en-US", { timeZone: timezone })).getTime();
+    const tzOffsetMinutes = (_tzMs - _utcMs) / 60000; // e.g. 240 for Asia/Dubai
+    // Shift reference so chrono sees "now" from the target timezone's wall-clock perspective.
+    // chrono's timezone option is unreliable with numeric offsets; manual shift is guaranteed.
+    const refInTz = new Date(_tzNow.getTime() + tzOffsetMinutes * 60000);
+    const parsedLocal = chrono.parseDate(rawDate, refInTz, { forwardDate: true });
+    if (!parsedLocal) {
+      console.warn(`[flowEngine] scheduleMeeting — could not parse date from: "${rawDate}"`);
+      return;
+    }
+    // parsedLocal is "3pm" as a wall-clock Date in the target TZ; subtract offset to get true UTC.
+    const parsedDate = new Date(parsedLocal.getTime() - tzOffsetMinutes * 60000);
+
+    const meetingEndDate = new Date(parsedDate.getTime() + duration * 60000);
+    const adminUser = await User.findById(session.companyAdmin);
+    console.log(`[flowEngine] scheduleMeeting — parsed date: ${parsedDate.toISOString()} | duration: ${duration}m | admin: ${adminUser?._id} | googleConnected: ${!!adminUser?.googleAccessToken}`);
+
+    let meetLink = "";
+    try {
+      if (provider === "google") {
+        if (!adminUser?.googleAccessToken) {
+          console.warn("[flowEngine] scheduleMeeting — googleAccessToken missing for admin, Google not connected");
+        } else {
+          console.log(`[flowEngine] scheduleMeeting — calling createGoogleMeetEvent, token starts: ${adminUser.googleAccessToken.slice(0, 20)}...`);
+          const { createGoogleMeetEvent } = require("../utils/googleCalendar");
+          meetLink = (await createGoogleMeetEvent(adminUser, {
+            meetingTitle: resolvedTitle,
+            meetingDescription: resolvedDesc,
+            meetingStartDate: parsedDate,
+            meetingEndDate,
+          }, timezone)) || "";
+          console.log(`[flowEngine] scheduleMeeting — createGoogleMeetEvent returned: "${meetLink}"`);
+        }
+      } else if (provider === "zoom") {
+        const { createZoomMeeting } = require("../utils/zoomCalendar");
+        const zoomData = await createZoomMeeting(adminUser, {
+          meetingTitle: resolvedTitle,
+          meetingDescription: resolvedDesc,
+          meetingStartDate: parsedDate,
+          meetingEndDate,
+        }, timezone).catch(() => null);
+        meetLink = zoomData?.joinUrl || "";
+      }
+    } catch (e) {
+      console.error(`[flowEngine] scheduleMeeting — calendar API error:`, e.message);
+    }
+
+    // Save meeting record to contact/lead
+    const smRec = await resolveContactModel(session.contactPhone, session.companyAdmin).catch(() => null);
+    if (smRec) {
+      const SmModel = smRec.type === "contact" ? Contact : Lead;
+      await SmModel.findByIdAndUpdate(smRec.recordId, {
+        $push: {
+          meetings: {
+            meeting_id: new mongoose.Types.ObjectId(),
+            meetingTitle: resolvedTitle,
+            meetingDescription: resolvedDesc,
+            meetingStartDate: parsedDate,
+            meetingType: "online",
+            meetingProvider: provider,
+            meetingLink: meetLink,
+            createdAt: new Date(),
+          },
+        },
+      }).catch((e) => console.warn("[flowEngine] scheduleMeeting — failed to save meeting record:", e.message));
+    }
+
+    // Store output variables in session
+    if (!session.variables) session.variables = new Map();
+    const setSessionVar = (k, v) => {
+      if (session.variables instanceof Map) session.variables.set(k, v);
+      else session.variables[k] = v;
+    };
+    setSessionVar(meetLinkVar, meetLink);
+    setSessionVar(meetTimeVar, parsedDate.toLocaleString("en-US", { timeZone: timezone, dateStyle: "full", timeStyle: "short" }));
+    await session.save();
+
+    console.log(`[flowEngine] scheduleMeeting SUCCESS — link=${meetLink || "(none)"} time=${parsedDate.toISOString()}`);
     return;
   }
 
@@ -431,6 +543,12 @@ const resolveNodeData = (data, variables) => {
 const buildVariablesMap = async (session) => {
   const variables = {};
   variables.phone = session.contactPhone;
+  variables.year  = String(new Date().getFullYear());
+  const adminUser = await User.findById(session.companyAdmin).select("email firstname lastname").lean().catch(() => null);
+  if (adminUser) {
+    variables.adminEmail    = adminUser.email || "";
+    variables.adminName     = `${adminUser.firstname || ""} ${adminUser.lastname || ""}`.trim();
+  }
   const rec = await resolveContactModel(session.contactPhone, session.companyAdmin).catch(() => null);
   if (rec) {
     const contact = await rec.model.findById(rec.recordId).lean().catch(() => null);
@@ -627,6 +745,25 @@ const executeNode = async (session, flow, userInput) => {
     const d = node.data || {};
     const question = d.question || d.message || "";
     console.log(`[flowEngine] captureInput node — field="${d.field}" question="${question}"`);
+
+    // Skip if node has skipIfExists=true AND the field already has a value on the record.
+    // This is opt-in per node — admins enable it only for fields like name/company
+    // where re-asking adds no value. Never auto-skip email etc. where the user
+    // may want to provide a different value for this specific flow.
+    if (d.skipIfExists && d.field && d.field !== "notes" && d.field !== "attachment") {
+      const rec = await resolveContactModel(session.contactPhone, session.companyAdmin).catch(() => null);
+      if (rec) {
+        const record = await rec.model.findById(rec.recordId).lean();
+        const existingValue = d.field === "email"
+          ? record?.emailAddresses?.[0]
+          : record?.[d.field];
+        if (existingValue && String(existingValue).trim()) {
+          console.log(`[captureInput] skipIfExists — field="${d.field}" already="${existingValue}" — advancing`);
+          await advanceSession(session, flow, node, null);
+          return;
+        }
+      }
+    }
     if (question && phoneNumberId && accessToken) {
       const variables = await buildVariablesMap(session);
       const resolvedQuestion = resolveVariables(question, variables);
@@ -1057,7 +1194,7 @@ const executeNode = async (session, flow, userInput) => {
   }
 
   // Action nodes (webhook can now return branchKey for response-branching)
-  if (["addToGroup", "removeFromGroup", "updateContact", "sendEmail", "webhook"].includes(node.type)) {
+  if (["addToGroup", "removeFromGroup", "updateContact", "sendEmail", "webhook", "scheduleMeeting"].includes(node.type)) {
     const result = await executeActionNode(node, session, flow);
     await advanceSession(session, flow, node, result?.branchKey || null);
     return;
@@ -1113,8 +1250,14 @@ const advanceSession = async (session, flow, currentNode, userInput) => {
 ───────────────────────────────────────────── */
 const INTERNAL_API_BASE = process.env.INTERNAL_API_BASE || "https://nf6fp9tcn6.execute-api.eu-north-1.amazonaws.com";
 
-const saveCapturedField = async (session, field, value, meta = {}, validation = {}) => {
+const saveCapturedField = async (session, field, value, meta = {}, validation = {}, options = {}) => {
   console.log(`[captureInput] saveCapturedField called — field="${field}" value="${value}" phone=${session.contactPhone}`);
+
+  // When summary mode is on, skip saving notes field as individual task entry
+  if (field === "notes" && options.skipNotesField) {
+    console.log(`[captureInput] skipNotesField=true — skipping individual note task (will appear in summary)`);
+    return { ok: true };
+  }
 
   if (!field) {
     console.warn("[captureInput] SKIP — no field configured on node");
@@ -1164,6 +1307,16 @@ const saveCapturedField = async (session, field, value, meta = {}, validation = 
     console.error(`[captureInput] API save FAILED — field="${field}" status=${err.response?.status} message="${apiMessage}"`);
     return { ok: false, message: apiMessage };
   }
+};
+
+/* ─────────────────────────────────────────────
+   FIELD LABELS — used by summary note builder and waFlow/questionnaire handlers
+───────────────────────────────────────────── */
+const FIELD_LABELS = {
+  firstname: "Name", lastname: "Last Name", email: "Email",
+  company: "Company", designation: "Job Title", phone: "Phone",
+  notes: "Note", website: "Website", linkedin: "LinkedIn",
+  instagram: "Instagram", status: "Status", attachment: "File",
 };
 
 /* ─────────────────────────────────────────────
@@ -1314,6 +1467,27 @@ const handleIncomingMessage = async (companyAdminId, fromPhone, messageType, mes
             console.log(`[waFlow][DEBUG] SAVE OK field="${mapping.contactField}"`);
           }
         }
+        // Push combined form submission to session.answers for summary note
+        const formParts = fieldMappings
+          .map(m => {
+            const rawVal = flowData[m.componentName];
+            if (rawVal === undefined || rawVal === null || rawVal === "") return null;
+            const value = Array.isArray(rawVal) ? rawVal.join(", ") : String(rawVal);
+            const fieldLabel = FIELD_LABELS[m.contactField] || m.componentName;
+            return `${fieldLabel}: ${value}`;
+          })
+          .filter(Boolean);
+        if (formParts.length) {
+          session.answers.push({
+            nodeId: currentNode.id,
+            nodeType: "waFlow",
+            question: currentNode.data?.header || currentNode.data?.body || "Form",
+            answer: formParts.join(" | "),
+            answeredAt: new Date(),
+          });
+          session.lastActivityAt = new Date();
+          await session.save();
+        }
       }
       await advanceSession(session, flow, currentNode, null);
       return;
@@ -1377,7 +1551,7 @@ const handleIncomingMessage = async (companyAdminId, fromPhone, messageType, mes
       session.answers.push({
         nodeId: currentNode.id,
         nodeType: currentNode.type,
-        question: currentNode.data?.body || currentNode.data?.message || "",
+        question: currentNode.data?.body || currentNode.data?.message || currentNode.data?.question || "",
         answer: userAnswer,
         answeredAt: new Date(),
       });
@@ -1482,7 +1656,7 @@ const handleIncomingMessage = async (companyAdminId, fromPhone, messageType, mes
           maxLength: currentNode.data?.maxLength,
           validationPattern: currentNode.data?.validationPattern,
           validationError: currentNode.data?.validationError,
-        });
+        }, { skipNotesField: !!flow.saveSummaryNote });
       } else {
         console.warn("[captureInput] no userAnswer extracted — message type:", messageType);
         saveResult = { ok: false, message: rejectionOverride || "Could not read your reply. Please try again." };
@@ -1646,11 +1820,21 @@ const handleIncomingMessage = async (companyAdminId, fromPhone, messageType, mes
         return;
       }
 
-      // Success — move to next question or complete
+      // Success — record answer, then move to next question or complete
+      if (userAnswer) {
+        session.answers.push({
+          nodeId: currentNode.id,
+          nodeType: "questionnaire",
+          question: currentQ.text || "",
+          answer: userAnswer,
+          answeredAt: new Date(),
+        });
+      }
       const nextIndex = state.questionIndex + 1;
       if (nextIndex >= questions.length) {
         session.questionnaireState = null;
         session.markModified("questionnaireState");
+        session.lastActivityAt = new Date();
         await session.save();
         await advanceSession(session, flow, currentNode, null);
         return;
@@ -1733,6 +1917,16 @@ const handleIncomingMessage = async (companyAdminId, fromPhone, messageType, mes
             rating,
           }).catch(() => {});
           console.log(`[csat] rating=${rating} saved for ${fromPhone}`);
+          const ratingLabels = { 5: "Excellent", 4: "Good", 3: "Average", 2: "Below average", 1: "Poor" };
+          session.answers.push({
+            nodeId: currentNode.id,
+            nodeType: "csat",
+            question: currentNode.data?.question || "How would you rate your experience?",
+            answer: `${rating}/5 — ${ratingLabels[rating] || ""}`,
+            answeredAt: new Date(),
+          });
+          session.lastActivityAt = new Date();
+          await session.save();
         }
         await advanceSession(session, flow, currentNode, null);
         return;
@@ -1760,6 +1954,15 @@ const handleIncomingMessage = async (companyAdminId, fromPhone, messageType, mes
             ).catch(() => {});
             console.log(`[locationRequest] coordinates saved: ${latitude}, ${longitude} for ${fromPhone}`);
           }
+          session.answers.push({
+            nodeId: currentNode.id,
+            nodeType: "locationRequest",
+            question: currentNode.data?.message || "Location",
+            answer: `${latitude}, ${longitude}`,
+            answeredAt: new Date(),
+          });
+          session.lastActivityAt = new Date();
+          await session.save();
         }
         await advanceSession(session, flow, currentNode, null);
         return;
@@ -2053,6 +2256,71 @@ const startFlowSession = async (flow, companyAdminId, phone, senderName = "", in
 };
 
 /* ─────────────────────────────────────────────
+   BUILD AUTOMATION SUMMARY NOTE
+───────────────────────────────────────────── */
+const buildSummaryNote = (session, flow) => {
+  const answers = session.answers || [];
+  if (!answers.length) return null;
+
+  const pad = (n) => String(n).padStart(2, "0");
+  const d = new Date();
+  const dateStr = `${pad(d.getDate())}/${pad(d.getMonth() + 1)}/${d.getFullYear()} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+
+  const statusLabel = { completed: "Completed", timeout: "Timed out", cancelled: "Cancelled by user", error: "Error" }[session.status] || session.status;
+
+  const lines = [
+    `🤖 Automation Summary — ${dateStr}`,
+    `Flow: ${flow.name}`,
+    `Status: ${statusLabel}`,
+    `────────────────────────────`,
+  ];
+
+  for (const ans of answers) {
+    const node = (flow.nodes || []).find(n => n.id === ans.nodeId);
+    const nodeData = node?.data || {};
+    let label = "";
+
+    if (ans.nodeType === "captureInput") {
+      const field = nodeData.field || "";
+      // For named fields (except notes), use the human label — e.g. "Name", "Email"
+      // For notes and unlabelled fields, prefer the question text the bot actually asked
+      if (FIELD_LABELS[field] && field !== "notes") {
+        label = FIELD_LABELS[field];
+      } else {
+        const q = (ans.question || nodeData.question || nodeData.message || "")
+          .split("\n")[0].replace(/[*_~`]/g, "").trim();
+        label = q.slice(0, 60) || FIELD_LABELS[field] || "Input";
+      }
+    } else if (["interactiveList", "interactiveButtons"].includes(ans.nodeType)) {
+      const nodeName = nodeData.nodeName?.trim();
+      if (nodeName) {
+        label = nodeName;
+      } else {
+        const body = (ans.question || nodeData.body || "")
+          .split("\n")[0].replace(/[*_~`👋🤖🛠️📦💰📅🔧👤🏢🚀🏦💻]/g, "").trim();
+        label = body.slice(0, 50) || "Selection";
+      }
+    } else if (ans.nodeType === "waFlow") {
+      label = nodeData.header || nodeData.body?.split("\n")[0]?.replace(/[*_~`]/g, "").trim() || "Form Submission";
+    } else if (ans.nodeType === "questionnaire") {
+      const q = (ans.question || "").split("\n")[0].replace(/[*_~`]/g, "").trim();
+      label = q.slice(0, 50) || "Answer";
+    } else if (ans.nodeType === "csat") {
+      label = "Satisfaction Rating";
+    } else if (ans.nodeType === "locationRequest") {
+      label = "Location";
+    } else {
+      const q = (ans.question || "").split("\n")[0].replace(/[*_~`]/g, "").trim();
+      label = q.slice(0, 50) || ans.nodeType;
+    }
+
+    lines.push(`${label}: ${ans.answer}`);
+  }
+
+  return lines.join("\n");
+};
+
+/* ─────────────────────────────────────────────
    END SESSION + SAVE SUBMISSION
 ───────────────────────────────────────────── */
 const endSession = async (session, flow, status) => {
@@ -2062,6 +2330,30 @@ const endSession = async (session, flow, status) => {
 
   // Resolve contact/lead
   const rec = await resolveContactModel(session.contactPhone, session.companyAdmin);
+
+  // Save single summary note if flow has saveSummaryNote enabled
+  if (flow.saveSummaryNote && rec) {
+    try {
+      const summaryText = buildSummaryNote(session, flow);
+      if (summaryText) {
+        const RecordModel = rec.type === "contact" ? Contact : Lead;
+        await RecordModel.findOneAndUpdate(
+          { _id: rec.recordId },
+          { $push: { tasks: {
+            task_id: new mongoose.Types.ObjectId(),
+            taskDescription: summaryText,
+            taskDueDate: null,
+            taskDueTime: null,
+            taskIsCompleted: false,
+            createdAt: new Date(),
+          }}}
+        );
+        console.log(`[endSession] summary note saved for ${rec.type} id=${rec.recordId} flow="${flow.name}"`);
+      }
+    } catch (e) {
+      console.error("[endSession] summary note save failed:", e.message);
+    }
+  }
 
   // Save submission (Option C)
   await WabaFlowSubmission.create({
@@ -2193,25 +2485,31 @@ const executeDripNode = async (sessionId, nodeId) => {
    NEW COMPANY ADMIN REGISTRATION TRIGGER
    Called (fire-and-forget) from signupWithEmail
 ───────────────────────────────────────────── */
-const checkNewRegistrationFlows = async (superAdminId, userData = {}) => {
+const checkNewRegistrationFlows = async (userData = {}) => {
   const { phone, firstname = "", email = "" } = userData;
   if (!phone) {
     console.log("[flowEngine:newCompanyAdmin] no phone — skipping");
     return;
   }
-  const flows = await WabaFlow.find({ companyAdmin: superAdminId, isActive: true });
+  // Search ALL active newCompanyAdmin flows across every account (superAdmin + companyAdmin like info@voycell.com)
+  const flows = await WabaFlow.find({ isActive: true });
+  let fired = 0;
   for (const flow of flows) {
     const triggerNode = flow.nodes.find((n) => n.type === "trigger");
     if (triggerNode?.data?.triggerType !== "newCompanyAdmin") continue;
-    console.log(`[flowEngine:newCompanyAdmin] matched flow="${flow.name}" phone=${phone}`);
-    await startFlowSession(flow, superAdminId, phone, firstname, {
+    // Verify flow owner has WABA credentials
+    const owner = await User.findById(flow.companyAdmin).select("whatsappWaba role").lean();
+    const hasWaba = !!(owner?.whatsappWaba?.phoneNumberId && owner?.whatsappWaba?.accessToken);
+    console.log(`[flowEngine:newCompanyAdmin] flow="${flow.name}" owner=${flow.companyAdmin} role=${owner?.role} hasWaba=${hasWaba}`);
+    if (!hasWaba) continue;
+    await startFlowSession(flow, flow.companyAdmin, phone, firstname, {
       reg_firstname: firstname,
       reg_email:     email,
       reg_phone:     phone,
     });
-    return; // only first matching active flow
+    fired++;
   }
-  console.log("[flowEngine:newCompanyAdmin] no active newCompanyAdmin flows found for superAdmin", superAdminId);
+  if (!fired) console.log("[flowEngine:newCompanyAdmin] no active newCompanyAdmin flows with WABA credentials found");
 };
 
 const executeDelayNode = async (sessionId, nodeId) => {

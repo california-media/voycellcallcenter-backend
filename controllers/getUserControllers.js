@@ -49,6 +49,15 @@ const getUserData = async (req, res) => {
     // Agent → numbers assigned specifically to them
     const isAgent = user.role === "user";
 
+    let agentCompanyName = "";
+    // Company branding logo: admin → own, agent → their company admin's
+    let companyLogoURL = user.role === "companyAdmin" ? user.companyLogoURL || "" : "";
+    if (isAgent && user.createdByWhichCompanyAdmin) {
+      const companyAdmin = await User.findById(user.createdByWhichCompanyAdmin).select("userInfo companyLogoURL").lean();
+      agentCompanyName = companyAdmin?.userInfo?.companyName || "";
+      companyLogoURL = companyAdmin?.companyLogoURL || "";
+    }
+
     // For company admins: assignedCallerNumbers should always be empty (their pool is driven by
     // assignedExtensions). Clear any stale entries that were incorrectly added.
     if (!isAgent && user.role === "companyAdmin" && (user.assignedCallerNumbers || []).length > 0) {
@@ -156,6 +165,7 @@ const getUserData = async (req, res) => {
           gender: user.gender,
           email: user.email,
           profileImageURL: user.profileImageURL,
+          companyLogoURL,
           instagram: user.instagram,
           linkedin: user.linkedin,
           telegram: user.telegram,
@@ -343,6 +353,7 @@ const getUserData = async (req, res) => {
           gender: user.gender,
           email: user.email,
           profileImageURL: user.profileImageURL,
+          companyLogoURL,
           instagram: user.instagram,
           linkedin: user.linkedin,
           telegram: user.telegram,
@@ -502,6 +513,7 @@ const getUserData = async (req, res) => {
       gender: user.gender,
       email: user.email,
       profileImageURL: user.profileImageURL,
+      companyLogoURL,
       instagram: user.instagram,
       linkedin: user.linkedin,
       telegram: user.telegram,
@@ -510,6 +522,7 @@ const getUserData = async (req, res) => {
       designation: user.designation,
       signupMethod: user.signupMethod,
       role: user.role,
+      agentCompanyName,
       referredBy: user.referredBy || null,
       myReferrals: user.myReferrals || [],
       referralCode: user.referralCode || null,
